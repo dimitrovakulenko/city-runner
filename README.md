@@ -24,6 +24,7 @@ Open <http://127.0.0.1:8000> using `poc` / `demo`. The demo uses synthetic activ
 ## Project documents
 
 - [Production development setup](docs/development.md)
+- [OVHcloud beta deployment](infra/ovhcloud/README.md)
 - [Private GPX upload API](docs/gpx-import.md)
 - [Resumable GPX/FIT ZIP and folder history imports](docs/history-imports.md)
 - [Equivalent GPX/FIT recordings and import removal](docs/recording-groups.md)

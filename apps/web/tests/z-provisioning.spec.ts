@@ -26,6 +26,9 @@ test('first activity prepares its city automatically and a second owner reuses t
   await page.getByRole('button', { name: 'Imports', exact: true }).click();
   const card = page.getByRole('region', { name: 'City preparation', exact: true });
   await expect(card).toContainText('Preparing Antwerp coverage', { timeout: 30_000 });
+  await expect(card.getByText('Preparing Antwerp coverage', { exact: false })).toBeHidden();
+  await card.locator('summary').first().click();
+  await expect(card.getByText('Preparing Antwerp coverage', { exact: false })).toBeVisible();
   const original = await (await page.request.get(`/api/activities/${activity}`, { headers: headers('provisioning') })).json();
   expect(original.processed).toBe(false);
   expect((await page.request.post(`${fixture}/release`)).ok()).toBe(true);

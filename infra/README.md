@@ -1,6 +1,6 @@
 # Production infrastructure
 
-Hetzner is the selected initial development host. Use the separate [Hetzner root and installation/recovery runbook](hetzner/README.md); it includes the web bundle, API, PostGIS, indexing worker and an independently retained deletion journal. The AWS configuration below remains an alternative with its own state. Local validation does not create or verify a hosted installation.
+OVHcloud is the selected initial beta host. Use the [OVHcloud VPS installation and deployment runbook](ovhcloud/README.md) for a single Ubuntu VM with the web bundle, API, PostGIS and indexing worker. The [Hetzner installation/recovery runbook](hetzner/README.md) and AWS configuration below remain alternatives with their own state. Local validation does not create or verify a hosted installation.
 
 Terraform defines one Ubuntu Lightsail VM with a static IP and a private, encrypted S3 bucket. Set `region`, `domain`, and `bucket_name` in a local `*.tfvars` file; `instance_bundle_id` selects the VM size. SSH ingress is closed unless `ssh_allowed_cidr` is set to a trusted CIDR.
 

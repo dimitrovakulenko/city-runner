@@ -126,7 +126,7 @@ try:
         @app.post('/__test__/provisioning/enable', include_in_schema=False)
         def fixture_enable_provisioning():
             import backend.app.city_geography_provider as provider_module
-            provider_module.get_city_geography_provider = lambda: SyntheticCityProvider()
+            provider_module.get_city_geography_provider = lambda country_code=None: SyntheticCityProvider()
             os.environ['CITY_GEOGRAPHY_PROVIDER'] = 'overpass'
             return {'enabled': True}
         @app.post('/__test__/provisioning/release', include_in_schema=False)

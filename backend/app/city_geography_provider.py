@@ -25,6 +25,19 @@ from backend.app.municipal_rules import (
 
 WORLD_CATALOG_URL = "https://download.geofabrik.de/index-v1.json"
 DEFAULT_OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+DRESEL_OVERPASS_URL = "https://ovp.dresel.systems/api/interpreter"
+# Public Geofabrik continent extracts, as used by the Dresel Overpass service.
+DRESEL_REGION_COUNTRIES = {
+    "api": "AD AL AT BA BE BG BY CH CY CZ DE DK EE ES FI FO FR GB GE GF GR HR HU IE IS IT LI LT LU LV MC MD ME MK MT NL NO PL PT RO RS SE SI SK TR UA",
+    "api-na": "CA GL MX PR US VI",
+    "api-ca": "BS BZ CR CU DO GT HN HT JM NI PA SV",
+    "api-sa": "AR BO BR CL CO EC GY PE PY SR UY VE",
+    "api-as": "AE AF AM AZ BD BH BN BT CN ID IL IN IQ IR JO JP KG KH KP KR KW KZ LA LB LK MM MN MV MY NP OM PH PK PS QA SG SY TH TJ TL TM TW UZ VN YE",
+    "api-af": "AO BF BI BJ BW CD CF CG CI CM CV DJ DZ EG ER ET GA GH GM GN GQ GW KE LR LS LY MA MG ML MR MU MW MZ NA NE NG RW SC SD SH SL SN SO SS ST SZ TD TG TN TZ UG ZA ZM ZW",
+    "api-oc": "AU CK FJ FM KI MH NC NR NU NZ PF PG PN PW SB TK TO TV VU WF WS",
+}
+DRESEL_COUNTRY_URLS = {country: f"https://ovp.dresel.systems/{region}/interpreter"
+                       for region, countries in DRESEL_REGION_COUNTRIES.items() for country in countries.split()}
 MAX_CATALOG_BYTES = 16 * 1024 * 1024
 MAX_CATALOG_FEATURES = 10_000
 MAX_CITY_CANDIDATES = 50_000
@@ -167,7 +180,7 @@ class CityGeographyProvider:
         deadline = time.monotonic() + NETWORK_TIMEOUT_SECONDS
         try:
             with httpx.Client(timeout=httpx.Timeout(NETWORK_TIMEOUT_SECONDS, connect=10, read=15, write=15, pool=10), follow_redirects=False,
-                              transport=self.transport, headers={"User-Agent": "CityRunner-development-geography/1.0", "Accept-Encoding": "identity"}) as client:
+                              transport=self.transport, headers={"User-Agent": "CityRunner/1.0 (+https://github.com/dimitrovakulenko/city-runner)", "Accept-Encoding": "identity"}) as client:
                 with client.stream("POST" if query is not None else "GET", url,
                                    data={"data": query} if query is not None else None) as response:
                     try:
@@ -470,10 +483,15 @@ class CityGeographyProvider:
         return {"source_timestamp": timestamp, "xml": payload}
 
 
-def get_city_geography_provider() -> CityGeographyProvider | None:
+def get_city_geography_provider(country_code: str | None = None) -> CityGeographyProvider | None:
     name = os.environ.get("CITY_GEOGRAPHY_PROVIDER", "disabled")
     if name == "disabled":
         return None
     if name != "overpass":
         raise CityGeographyError("invalid_city_provider_configuration")
-    return CityGeographyProvider(overpass_url=os.environ.get("CITY_OVERPASS_URL", DEFAULT_OVERPASS_URL))
+    endpoint = os.environ.get("CITY_OVERPASS_URL", DEFAULT_OVERPASS_URL)
+    if endpoint == DRESEL_OVERPASS_URL and country_code is not None:
+        endpoint = DRESEL_COUNTRY_URLS.get(_country(country_code))
+        if endpoint is None:
+            raise CityGeographyError("city_provider_region_unavailable")
+    return CityGeographyProvider(overpass_url=endpoint)

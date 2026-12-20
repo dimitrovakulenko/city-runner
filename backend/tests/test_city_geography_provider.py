@@ -7,7 +7,7 @@ from urllib.parse import parse_qs
 import httpx
 
 from backend.app.city_geography_provider import (
-    CityGeographyError, CityGeographyProvider, WORLD_CATALOG_URL,
+    CityGeographyError, CityGeographyProvider, DRESEL_OVERPASS_URL, WORLD_CATALOG_URL,
     country_admin_levels, country_selector_profile, get_city_geography_provider,
 )
 from backend.app.municipal_rules import (
@@ -400,6 +400,22 @@ class CityGeographyProviderTests(unittest.TestCase):
         for endpoint in ("http://example.com", "https://user:secret@example.com", "https://example.com/#fragment", "https://example.com/?query"):
             with self.subTest(endpoint=endpoint), self.assertRaises(CityGeographyError):
                 CityGeographyProvider(overpass_url=endpoint)
+
+    def test_dresel_provider_selects_the_continent_from_public_country(self):
+        with patch.dict(os.environ, {"CITY_GEOGRAPHY_PROVIDER": "overpass", "CITY_OVERPASS_URL": DRESEL_OVERPASS_URL}, clear=True):
+            for country, region in {"BE": "api", "US": "api-na", "MX": "api-na", "CU": "api-ca",
+                                    "BR": "api-sa", "AZ": "api-as", "JP": "api-as", "BJ": "api-af", "NZ": "api-oc"}.items():
+                with self.subTest(country=country):
+                    provider = get_city_geography_provider(country)
+                    self.assertEqual(provider.overpass_url, f"https://ovp.dresel.systems/{region}/interpreter")
+            for country in country_admin_levels():
+                self.assertIsInstance(get_city_geography_provider(country), CityGeographyProvider)
+            self.assertEqual(get_city_geography_provider().overpass_url, DRESEL_OVERPASS_URL)
+            with self.assertRaisesRegex(CityGeographyError, "city_provider_region_unavailable"):
+                get_city_geography_provider("AQ")
+        worldwide = "https://overpass.private.coffee/api/interpreter"
+        with patch.dict(os.environ, {"CITY_GEOGRAPHY_PROVIDER": "overpass", "CITY_OVERPASS_URL": worldwide}, clear=True):
+            self.assertEqual(get_city_geography_provider("NZ").overpass_url, worldwide)
 
     def test_profiles_are_captured_and_special_overrides_only_narrow_levels(self):
         self.assertEqual(country_admin_levels()["CA"], [6, 8])

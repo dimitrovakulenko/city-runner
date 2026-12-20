@@ -21,8 +21,12 @@ MAX_OWNER_CITIES = 20
 MAX_OWNER_ENROLLMENT = 20
 MAX_PROVIDER_ATTEMPTS = 5
 PROVIDER_LEASE_SECONDS = 300
-PUBLIC_TASK_LIMIT = 100
-PUBLIC_DAILY_BYTES = 268_435_456
+PUBLIC_TASK_LIMIT = int(os.getenv("CITY_PUBLIC_TASK_LIMIT", "100"))
+if PUBLIC_TASK_LIMIT < 1:
+    raise ValueError("CITY_PUBLIC_TASK_LIMIT must be positive")
+PUBLIC_DAILY_BYTES = int(os.getenv("CITY_PUBLIC_DAILY_BYTES", "268435456"))
+if PUBLIC_DAILY_BYTES < 64 * 1024 * 1024:
+    raise ValueError("CITY_PUBLIC_DAILY_BYTES must allow at least one 64 MiB city extract")
 PUBLIC_REQUEST_GAP_SECONDS = 2
 MAX_OWNER_COUNTRIES = 20
 MAX_CITY_CANDIDATES_PER_STEP = 20
@@ -975,7 +979,7 @@ def _perform_public_request(engine: Engine, task: dict[str, Any]) -> None:
 
     provider = None
     try:
-        provider = get_city_geography_provider()
+        provider = get_city_geography_provider(task.get("country_code"))
         if provider is None:
             _finish_public_request(engine, task, error_code="city_provider_disabled", downloaded=0)
             return

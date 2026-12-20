@@ -24,6 +24,7 @@ from backend.app.city_provisioning import (
     _prepare_one_owner_step,
     _perform_public_request,
     _provider_versions,
+    _reserve_public_request,
     _world_candidate_countries,
     enqueue_preparation_request,
     process_city_provisioning_step,
@@ -157,6 +158,36 @@ class CityProvisioningPostgisTests(unittest.TestCase):
             with self.engine.begin() as db:
                 db.execute(text("DELETE FROM city_public_tasks WHERE task_key=:key"), {"key": key})
                 db.execute(text("""UPDATE city_provider_admission SET bytes_reserved=:bytes_reserved,
+                    active_task_key=:active_task_key,active_lease_token=:active_lease_token,
+                    active_lease_until=:active_lease_until WHERE singleton=TRUE"""), previous)
+
+    def test_expanded_download_budget_admits_more_tasks(self):
+        key = 'city:budget:' + uuid.uuid4().hex
+        old_byte_limit = 256 * 1024 * 1024
+        with self.engine.begin() as db:
+            previous = dict(db.execute(text("SELECT * FROM city_provider_admission WHERE singleton=TRUE")).mappings().one())
+            db.execute(text("""INSERT INTO city_public_tasks(task_key,task_kind,country_code,relation_id,created_at)
+                VALUES (:key,'city','BE',900,'epoch')"""), {"key": key})
+            db.execute(text("""UPDATE city_provider_admission SET utc_day=(clock_timestamp() AT TIME ZONE 'UTC')::date,
+                requests_reserved=100,bytes_reserved=:bytes,next_request_at=clock_timestamp()-interval '1 second',
+                active_task_key=NULL,active_lease_token=NULL,active_lease_until=NULL WHERE singleton=TRUE"""),
+                {"bytes": old_byte_limit})
+        try:
+            with patch('backend.app.city_provisioning.PUBLIC_TASK_LIMIT', 500), patch(
+                    'backend.app.city_provisioning.PUBLIC_DAILY_BYTES', 1024 * 1024 * 1024):
+                task = _reserve_public_request(self.engine, city_only=True)
+                self.assertIsNotNone(task)
+                self.assertEqual(task['task_key'], key)
+                self.assertIsNone(_reserve_public_request(self.engine, city_only=True))
+                _finish_public_request(self.engine, task, error_code='city_provider_timeout', downloaded=1024)
+                with self.engine.connect() as db:
+                    counts = db.execute(text("SELECT requests_reserved,bytes_reserved FROM city_provider_admission WHERE singleton=TRUE")).one()
+                self.assertEqual(tuple(counts), (101, old_byte_limit + 1024))
+        finally:
+            with self.engine.begin() as db:
+                db.execute(text("DELETE FROM city_public_tasks WHERE task_key=:key"), {"key": key})
+                db.execute(text("""UPDATE city_provider_admission SET utc_day=:utc_day,
+                    requests_reserved=:requests_reserved,bytes_reserved=:bytes_reserved,next_request_at=:next_request_at,
                     active_task_key=:active_task_key,active_lease_token=:active_lease_token,
                     active_lease_until=:active_lease_until WHERE singleton=TRUE"""), previous)
 
@@ -329,8 +360,9 @@ class CityProvisioningPostgisTests(unittest.TestCase):
         try:
             with self.engine.connect() as db:
                 task = dict(db.execute(text('SELECT * FROM city_public_tasks WHERE task_key=:key'), {'key': key}).mappings().one())
-            with patch('backend.app.city_geography_provider.get_city_geography_provider', return_value=LegacyProvider()):
+            with patch('backend.app.city_geography_provider.get_city_geography_provider', return_value=LegacyProvider()) as factory:
                 _perform_public_request(self.engine, task)
+            factory.assert_called_once_with('BE')
             self.assertEqual(calls, [('BE', [8])])
             with self.engine.connect() as db:
                 self.assertEqual(db.execute(text('SELECT status FROM city_public_tasks WHERE task_key=:key'), {'key': key}).scalar_one(), 'succeeded')

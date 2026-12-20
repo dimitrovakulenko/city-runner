@@ -33,6 +33,11 @@ jobs:
           docker build -f scripts/superset/AcceptancePostgis.Dockerfile -t analytics-acceptance-postgis scripts/superset
           docker run -d --rm --name analytics-acceptance-postgis -e POSTGRES_PASSWORD=disposable-analytics-acceptance -p 55447:5432 analytics-acceptance-postgis
           for attempt in {1..30}; do docker exec analytics-acceptance-postgis pg_isready -U postgres && break; sleep 1; done
+      - name: Verify on-demand map preparation and shared city caching
+        env:
+          POSTGIS_ADMIN_DATABASE_URL: postgresql+psycopg://postgres:disposable-analytics-acceptance@127.0.0.1:55447/postgres
+          WEB_TEST_BROWSER_CHANNEL: chromium
+        run: npm --prefix apps/web run test:browser -- z-provisioning.spec.ts
       - name: Verify real application authoring and deletion replay
         env:
           SUPERSET_PROBE_ADMIN_DATABASE_URL: postgresql+psycopg://postgres:disposable-analytics-acceptance@127.0.0.1:55447/postgres
@@ -45,7 +50,10 @@ jobs:
           path: /tmp/analytics-application-results
       - name: Remove disposable PostGIS
         if: always()
-        run: docker rm -f analytics-acceptance-postgis
+        run: |
+          if docker container inspect analytics-acceptance-postgis >/dev/null 2>&1; then
+            docker rm -f analytics-acceptance-postgis
+          fi
 
   analytics-upgrade:
     runs-on: ubuntu-latest
@@ -146,8 +154,8 @@ jobs:
           terraform_wrapper: false
       - name: Check deployment scripts
         run: |
-          bash -n scripts/deploy/build-release.sh scripts/deploy/install-hetzner.sh
-          shellcheck scripts/deploy/build-release.sh scripts/deploy/install-hetzner.sh
+          for script in scripts/deploy/*.sh; do bash -n "$script"; done
+          shellcheck scripts/deploy/*.sh
       - name: Validate Hetzner configuration without cloud credentials
         run: |
           terraform -chdir=infra/hetzner fmt -check -recursive
