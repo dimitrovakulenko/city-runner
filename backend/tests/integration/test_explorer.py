@@ -183,6 +183,18 @@ class ExplorerPostgisTests(unittest.TestCase):
         partial = self.client.get(path, params={"dataset_id": self.dataset, "filter": "partial"},
                                   headers=self.headers()).json()
         self.assertEqual([row["name"] for row in partial["items"]], ["Tiny Road"])
+        highlights_path = f"/api/cities/{self.city_id}/street-highlights"
+        highlighted = self.client.get(highlights_path, params={"dataset_id": self.dataset, "filter": "partial"},
+                                      headers=self.headers())
+        self.assertEqual(highlighted.status_code, 200, highlighted.text)
+        self.assertEqual(highlighted.json()["total"], 1)
+        self.assertEqual([(item["street_id"], item["state"]) for item in highlighted.json()["items"]],
+                         [(str(self.streets["Tiny Road"]), "partial")])
+        self.assertIn(highlighted.json()["items"][0]["geometry"]["type"], ("LineString", "MultiLineString"))
+        missing = self.client.get(highlights_path, params={"dataset_id": self.dataset, "filter": "missing"},
+                                  headers=self.headers(self.other)).json()
+        self.assertEqual(missing["total"], 2)
+        self.assertEqual({item["street_id"] for item in missing["items"]}, {str(street_id) for street_id in self.streets.values()})
         strict_incomplete = self.client.get(path, params={"dataset_id": self.dataset, "rule": "strict",
                                                           "filter": "incomplete"},
                                             headers=self.headers()).json()
@@ -342,6 +354,14 @@ class ExplorerPostgisTests(unittest.TestCase):
         ascending = page(sort="completion-asc")
         self.assertEqual([row["name"] for row in ascending["items"]], [
             "Tiny Road", "Gamma Road", "Alpha Road", "Beta Road", "Long Road", "Delta Road",
+        ])
+        status_order = page(sort="status")
+        self.assertEqual([row["name"] for row in status_order["items"]], [
+            "Tiny Road", "Gamma Road", "Alpha Road", "Long Road", "Beta Road", "Delta Road",
+        ])
+        self.assertEqual([row["name"] for row in page(sort="status", filter="missing")["items"]], ["Tiny Road"])
+        self.assertEqual([row["name"] for row in page(sort="status", filter="partial")["items"]], [
+            "Gamma Road", "Alpha Road", "Long Road",
         ])
         remaining = page(sort="remaining-asc")
         self.assertEqual([row["name"] for row in remaining["items"]], [

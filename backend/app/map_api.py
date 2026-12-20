@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.engine import Engine
@@ -30,6 +30,11 @@ MAX_FEATURE_POINTS = 500
 MAX_RESPONSE_POINTS = 20000
 MAX_GEOMETRY_BYTES = 1_000_000
 NODE_ZOOM = 16
+NODE_OVERVIEW_ZOOM = 12
+MAX_OVERVIEW_NODES = 5000
+WORLD_OVERVIEW_ZOOM = 9
+MAX_OVERVIEW_ACTIVITIES = 20000
+MAX_OVERVIEW_LOCATIONS = 2000
 STATEMENT_TIMEOUT_MS = 1500
 
 
@@ -71,6 +76,12 @@ class TrackFeature(BaseModel):
     geometry: dict[str, Any]
 
 
+class TrackPage(BaseModel):
+    tracks: list[TrackFeature]
+    next_cursor: str | None
+    truncated: bool
+
+
 class StreetFeature(BaseModel):
     street_id: str
     way_id: str
@@ -93,6 +104,12 @@ class MissingNode(BaseModel):
     latitude: float
 
 
+class ActivityLocation(BaseModel):
+    longitude: float
+    latitude: float
+    activity_count: int
+
+
 class MapLimits(BaseModel):
     tracks: LayerLimit
     streets: LayerLimit
@@ -100,6 +117,8 @@ class MapLimits(BaseModel):
     cities: LayerLimit
     points: LayerLimit
     geometry_bytes: LayerLimit
+    visited_nodes: LayerLimit = LayerLimit(returned=0, limit=0, truncated=False)
+    activity_locations: LayerLimit = LayerLimit(returned=0, limit=0, truncated=False)
 
 
 class MapResponse(BaseModel):
@@ -113,6 +132,8 @@ class MapResponse(BaseModel):
     tracks: list[TrackFeature]
     streets: list[StreetFeature]
     missing_nodes: list[MissingNode]
+    visited_nodes: list[MissingNode] = Field(default_factory=list)
+    activity_locations: list[ActivityLocation] = Field(default_factory=list)
     node_state: Literal["ready", "pending", "not-requested", "geography_pending"]
     limits: MapLimits
     filters: ActivityFilters = ActivityFilters()
@@ -165,7 +186,7 @@ class BBox(BaseModel):
     north: float
 
     @classmethod
-    def parse(cls, value: str) -> "BBox":
+    def parse(cls, value: str, *, wide_overview: bool = False) -> "BBox":
         try:
             parts = [float(part.strip()) for part in value.split(",")]
         except ValueError as error:
@@ -181,9 +202,9 @@ class BBox(BaseModel):
             raise ValueError("bbox must not wrap the antimeridian and west must be less than east")
         if south >= north:
             raise ValueError("bbox south must be less than north")
-        if east - west > MAX_BBOX_WIDTH or north - south > MAX_BBOX_HEIGHT:
+        if not wide_overview and (east - west > MAX_BBOX_WIDTH or north - south > MAX_BBOX_HEIGHT):
             raise ValueError("bbox exceeds the maximum viewport size")
-        if (east - west) * (north - south) > MAX_BBOX_AREA:
+        if not wide_overview and (east - west) * (north - south) > MAX_BBOX_AREA:
             raise ValueError("bbox exceeds the maximum viewport area")
         return cls(west=west, south=south, east=east, north=north)
 
@@ -194,6 +215,36 @@ class BBox(BaseModel):
 
 def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/api/map/tracks", response_model=TrackPage)
+    def track_page(
+        bbox: str = Query(min_length=7, max_length=100),
+        zoom: float = Query(ge=0, le=24),
+        before: int | None = Query(None, ge=-9_223_372_036_854_775_808, le=9_223_372_036_854_775_807),
+        date_from: str | None = Query(None, max_length=10),
+        date_to: str | None = Query(None, max_length=10),
+        activity_type: str | None = Query(None, max_length=200),
+        source: SourceFilter = Query("all"),
+        account_id: str = Depends(current_user),
+    ):
+        try:
+            bounds = BBox.parse(bbox)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if not math.isfinite(zoom):
+            raise HTTPException(status_code=422, detail="zoom must be finite")
+        filters = canonical_filters(date_from, date_to, activity_type, source)
+        with _query_connection(engine) as db:
+            with db.begin():
+                db.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT_MS}ms'"))
+                rows = _track_rows(db, bounds, zoom, account_id, filters, before)
+        next_cursor = str(rows[MAX_TRACKS - 1]["id"]) if len(rows) > MAX_TRACKS else None
+        tracks, _, _, dropped = _append_geometry_features(
+            [row for row in rows[:MAX_TRACKS] if row["empty"] is not True], "geometry_json",
+            MAX_TRACKS * MAX_FEATURE_POINTS, MAX_GEOMETRY_BYTES, initial_points=0, initial_bytes=0,
+            make=_track_feature,
+        )
+        return TrackPage(tracks=tracks, next_cursor=next_cursor, truncated=dropped)
 
     @router.get("/api/datasets", response_model=DatasetPage)
     def datasets(rule: Literal["normal", "strict"] = Query("normal"),
@@ -212,7 +263,7 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
                 where = "(:q='' OR strpos(lower(region),lower(:q))>0)"
                 total = int(db.execute(text(f"{matching} SELECT count(*) FROM datasets WHERE {where}"), params).scalar_one())
                 rows = db.execute(text(f"""{matching} SELECT id,region FROM datasets WHERE {where}
-                    ORDER BY lower(region),id LIMIT :limit OFFSET :offset"""), params).mappings().all()
+                    ORDER BY substring(region FROM ', ([A-Z]{{2}})$') NULLS LAST,lower(region),id LIMIT :limit OFFSET :offset"""), params).mappings().all()
                 items = [_dataset_catalog_item(db, account_id, row, rule) for row in rows]
         return DatasetPage(rule=rule, items=items, page=page, page_size=page_size, total=total)
 
@@ -242,17 +293,33 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
         activity_type: str | None = Query(None, max_length=200),
         source: SourceFilter = Query("all"),
         coverage_scope: Literal["lifetime", "filtered"] = Query("lifetime"),
+        overview_nodes: bool = Query(False),
+        include_missing: bool = Query(True),
+        include_visited: bool = Query(True),
+        include_streets: bool = Query(True),
         account_id: str = Depends(current_user),
     ):
-        try:
-            bounds = BBox.parse(bbox)
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
         if not math.isfinite(zoom):
             raise HTTPException(status_code=422, detail="zoom must be finite")
+        wide_overview = overview_nodes and zoom < WORLD_OVERVIEW_ZOOM
+        try:
+            bounds = BBox.parse(bbox, wide_overview=wide_overview)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
         filters = canonical_filters(date_from, date_to, activity_type, source)
+        if wide_overview:
+            with _query_connection(engine) as db:
+                with db.begin():
+                    db.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT_MS}ms'"))
+                    return _world_overview(db, bounds, zoom, account_id, filters, coverage_scope)
         params = _bbox_params(bounds)
         tolerance = min(0.01, max(0.000002, 0.0003 * (2 ** (12 - zoom))))
+        overview = overview_nodes and NODE_OVERVIEW_ZOOM <= zoom < NODE_ZOOM
+        node_limit = (MAX_OVERVIEW_NODES if overview else MAX_NODES) if include_missing else 0
+        visited_limit = (MAX_OVERVIEW_NODES if overview else 5000 if overview_nodes else 0) if include_visited else 0
+        extra_nodes = max(0, node_limit - MAX_NODES) + visited_limit
+        point_limit = MAX_RESPONSE_POINTS + extra_nodes
+        geometry_limit = MAX_GEOMETRY_BYTES + extra_nodes * 64
         with _query_connection(engine) as db:
             with db.begin():
                 db.execute(text(f"SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT_MS}ms'"))
@@ -275,19 +342,13 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
                                     bounds=(r["west"], r["south"], r["east"], r["north"]))
                           for r in city_rows]
 
-                track_params: dict[str, Any] = {**params, "account_id": account_id,
-                    "limit": MAX_TRACKS + 1, "max_points": MAX_FEATURE_POINTS,
-                    "max_source_points": MAX_TRACK_SOURCE_POINTS, "tolerance": tolerance}
-                track_filter = activity_predicate(filters, "a", track_params)
-                raw_tracks = db.execute(text(_TRACK_QUERY.replace("/* ACTIVITY_FILTER */", track_filter)),
-                                        track_params).mappings().all()
+                raw_tracks = _track_rows(db, bounds, zoom, account_id, filters, None)
                 track_truncated = len(raw_tracks) > MAX_TRACKS
                 raw_tracks = raw_tracks[:MAX_TRACKS]
                 tracks, used_points, used_bytes, track_dropped = _append_geometry_features(
                     raw_tracks, "geometry_json", MAX_RESPONSE_POINTS, MAX_GEOMETRY_BYTES,
                     initial_points=0, initial_bytes=0,
-                    make=lambda row, geometry: TrackFeature(activity_id=str(row["id"]),
-                        name=row["name"], date=row["date"] or "unknown", geometry=geometry),
+                    make=_track_feature,
                 )
                 track_truncated = track_truncated or track_dropped or any(
                     r["point_count"] is None or r["point_count"] > MAX_FEATURE_POINTS for r in raw_tracks)
@@ -295,9 +356,11 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
                 raw_streets = []
                 street_truncated = False
                 missing_nodes = []
+                visited_nodes = []
                 missing_truncated = False
+                visited_truncated = False
                 node_state = "not-requested"
-                if dataset_ids:
+                if dataset_ids and include_streets and (not overview_nodes or zoom >= NODE_OVERVIEW_ZOOM):
                     raw_streets = db.execute(text(_STREET_QUERY), {
                         **params, "dataset_ids": dataset_ids, "account_id": account_id,
                         "limit": MAX_STREETS + 1,
@@ -322,13 +385,13 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
                 street_truncated = street_truncated or street_dropped or any(
                     r["point_count"] is None or r["point_count"] > MAX_FEATURE_POINTS for r in raw_streets)
 
-                if zoom >= NODE_ZOOM and dataset_ids:
+                if (zoom >= NODE_ZOOM or overview) and dataset_ids and (node_limit or visited_limit):
                     ready_ids = [dataset_id for dataset_id in dataset_ids if readiness.get(int(dataset_id)) in {"ready", "not-matched"}]
                     pending_ids = len(ready_ids) != len(dataset_ids)
                     node_state = "pending" if pending_ids else "ready"
                     if ready_ids:
                         node_params: dict[str, Any] = {**params, "dataset_ids": ready_ids,
-                            "account_id": account_id, "limit": MAX_NODES + 1}
+                            "account_id": account_id, "limit": node_limit + 1}
                         node_query = _MISSING_NODE_QUERY
                         if coverage_scope == "filtered":
                             node_query = node_query.replace("/* FILTERED_ACTIVITY_JOIN */",
@@ -338,18 +401,32 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
                         else:
                             node_query = node_query.replace("/* FILTERED_ACTIVITY_JOIN */", "")
                             node_query = node_query.replace("/* FILTERED_SOURCE */", "")
-                        node_rows = db.execute(text(node_query), node_params).mappings().all()
-                        missing_truncated = len(node_rows) > MAX_NODES
-                        for row in node_rows[:MAX_NODES]:
-                            coordinate_bytes = len(f"[{row['longitude']},{row['latitude']}],".encode("ascii"))
-                            if used_points >= MAX_RESPONSE_POINTS or used_bytes + coordinate_bytes > MAX_GEOMETRY_BYTES:
-                                missing_truncated = True
-                                continue
-                            missing_nodes.append(MissingNode(node_id=str(row["node_id"]),
-                                dataset_id=str(row["dataset_id"]), longitude=row["longitude"],
-                                latitude=row["latitude"]))
-                            used_points += 1
-                            used_bytes += coordinate_bytes
+                        if node_limit:
+                            node_rows = db.execute(text(node_query.replace("/* NODE_MATCH */", "NOT EXISTS")), node_params).mappings().all()
+                            missing_truncated = len(node_rows) > node_limit
+                            for row in node_rows[:node_limit]:
+                                coordinate_bytes = len(f"[{row['longitude']},{row['latitude']}],".encode("ascii"))
+                                if used_points >= point_limit or used_bytes + coordinate_bytes > geometry_limit:
+                                    missing_truncated = True
+                                    continue
+                                missing_nodes.append(MissingNode(node_id=str(row["node_id"]),
+                                    dataset_id=str(row["dataset_id"]), longitude=row["longitude"],
+                                    latitude=row["latitude"]))
+                                used_points += 1
+                                used_bytes += coordinate_bytes
+                        if visited_limit:
+                            node_rows = db.execute(text(node_query.replace("/* NODE_MATCH */", "EXISTS")),
+                                                   {**node_params, "limit": visited_limit + 1}).mappings().all()
+                            visited_truncated = len(node_rows) > visited_limit
+                            for row in node_rows[:visited_limit]:
+                                coordinate_bytes = len(f"[{row['longitude']},{row['latitude']}],".encode("ascii"))
+                                if used_points >= point_limit or used_bytes + coordinate_bytes > geometry_limit:
+                                    visited_truncated = True
+                                    continue
+                                visited_nodes.append(MissingNode(node_id=str(row["node_id"]), dataset_id=str(row["dataset_id"]),
+                                    longitude=row["longitude"], latitude=row["latitude"]))
+                                used_points += 1
+                                used_bytes += coordinate_bytes
                 elif not dataset_ids:
                     node_state = "geography_pending"
 
@@ -361,16 +438,17 @@ def create_map_router(engine: Engine, current_user: Callable[..., str]) -> APIRo
             bbox=bounds.values, zoom=zoom, geography_state=geography_state,
             pending_imports=pending_imports,
             dataset_truncated=dataset_truncated, datasets=datasets, cities=cities,
-            tracks=tracks, streets=streets, missing_nodes=missing_nodes, node_state=node_state,
+            tracks=tracks, streets=streets, missing_nodes=missing_nodes, visited_nodes=visited_nodes, node_state=node_state,
             limits=MapLimits(
                 tracks=LayerLimit(returned=len(tracks), limit=MAX_TRACKS, truncated=track_truncated),
                 streets=LayerLimit(returned=len(streets), limit=MAX_STREETS, truncated=street_truncated),
-                missing_nodes=LayerLimit(returned=len(missing_nodes), limit=MAX_NODES, truncated=missing_truncated),
+                missing_nodes=LayerLimit(returned=len(missing_nodes), limit=node_limit, truncated=missing_truncated),
+                visited_nodes=LayerLimit(returned=len(visited_nodes), limit=visited_limit, truncated=visited_truncated),
                 cities=LayerLimit(returned=len(cities), limit=MAX_CITIES, truncated=city_truncated),
-                points=LayerLimit(returned=used_points, limit=MAX_RESPONSE_POINTS,
-                                  truncated=track_truncated or street_truncated or missing_truncated),
-                geometry_bytes=LayerLimit(returned=used_bytes, limit=MAX_GEOMETRY_BYTES,
-                                          truncated=track_truncated or street_truncated or missing_truncated),
+                points=LayerLimit(returned=used_points, limit=point_limit,
+                                  truncated=track_truncated or street_truncated or missing_truncated or visited_truncated),
+                geometry_bytes=LayerLimit(returned=used_bytes, limit=geometry_limit,
+                                          truncated=track_truncated or street_truncated or missing_truncated or visited_truncated),
             ),
             filters=filters, coverage_scope=coverage_scope,
         )
@@ -623,6 +701,61 @@ def _bbox_params(bounds: BBox) -> dict[str, float]:
     return {"west": bounds.west, "south": bounds.south, "east": bounds.east, "north": bounds.north}
 
 
+def _track_rows(db, bounds: BBox, zoom: float, account_id: str, filters: ActivityFilters, before: int | None):
+    params = {**_bbox_params(bounds), "account_id": account_id, "before": before,
+        "limit": MAX_TRACKS + 1, "max_points": MAX_FEATURE_POINTS,
+        "max_source_points": MAX_TRACK_SOURCE_POINTS,
+        "tolerance": min(0.01, max(0.000002, 0.0001 * (2 ** (12 - zoom))))}
+    predicate = activity_predicate(filters, "a", params)
+    return db.execute(text(_TRACK_QUERY.replace("/* ACTIVITY_FILTER */", predicate)), params).mappings().all()
+
+
+def _world_overview(db, bounds: BBox, zoom: float, account_id: str, filters: ActivityFilters, coverage_scope):
+    """Return bounded groups of actual activity locations, without city/node queries or track pagination."""
+    params = {**_bbox_params(bounds), "account_id": account_id,
+              "candidate_limit": MAX_OVERVIEW_ACTIVITIES + 1,
+              "activity_limit": MAX_OVERVIEW_ACTIVITIES, "location_limit": MAX_OVERVIEW_LOCATIONS + 1,
+              "cell": 360.0 / (512 * (2 ** zoom)) * 32}
+    predicate = activity_predicate(filters, "a", params)
+    rows = db.execute(text(f"""
+        WITH box AS (SELECT ST_MakeEnvelope(:west,:south,:east,:north,4326) AS geom),
+        candidates AS MATERIALIZED (
+          SELECT a.id,a.track_geometry FROM activities a CROSS JOIN box
+          WHERE a.user_id=:account_id AND a.track_geometry IS NOT NULL
+            AND a.track_geometry && box.geom AND ({predicate})
+          ORDER BY id DESC LIMIT :candidate_limit
+        ), first_parts AS MATERIALIZED (
+          SELECT ST_GeometryN(track_geometry,1) AS geom
+          FROM candidates ORDER BY id DESC LIMIT :activity_limit
+        ), places AS MATERIALIZED (
+          SELECT CASE WHEN GeometryType(geom)='POINT' THEN geom ELSE ST_StartPoint(geom) END AS point
+          FROM first_parts
+        ), visible AS (
+          SELECT ST_X(point) AS lon,ST_Y(point) AS lat FROM places CROSS JOIN box
+          WHERE NOT ST_IsEmpty(point) AND ST_Covers(box.geom,point)
+        )
+        SELECT avg(lon) AS longitude,avg(lat) AS latitude,count(*) AS activity_count,
+          (SELECT count(*) FROM candidates) AS candidates
+        FROM visible GROUP BY floor((lon+180)/:cell),floor((lat+90)/:cell)
+        ORDER BY count(*) DESC,min(lon),min(lat) LIMIT :location_limit
+    """), params).mappings().all()
+    locations = [ActivityLocation(longitude=row["longitude"], latitude=row["latitude"],
+                                  activity_count=row["activity_count"]) for row in rows[:MAX_OVERVIEW_LOCATIONS]]
+    truncated = len(rows) > MAX_OVERVIEW_LOCATIONS or bool(rows and rows[0]["candidates"] > MAX_OVERVIEW_ACTIVITIES)
+    empty = LayerLimit(returned=0, limit=0, truncated=False)
+    location_limit = LayerLimit(returned=len(locations), limit=MAX_OVERVIEW_LOCATIONS, truncated=truncated)
+    return MapResponse(bbox=bounds.values, zoom=zoom, geography_state="supported",
+        pending_imports=_pending_import_count(db, account_id), dataset_truncated=False,
+        datasets=[], cities=[], tracks=[], streets=[], missing_nodes=[], node_state="not-requested",
+        activity_locations=locations, filters=filters, coverage_scope=coverage_scope,
+        limits=MapLimits(tracks=empty, streets=empty, cities=empty, missing_nodes=empty,
+            points=location_limit, geometry_bytes=empty, activity_locations=location_limit))
+
+
+def _track_feature(row, geometry):
+    return TrackFeature(activity_id=str(row["id"]), name=row["name"], date=row["date"] or "unknown", geometry=geometry)
+
+
 @contextmanager
 def _query_connection(engine):
     try:
@@ -655,17 +788,18 @@ _TRACK_QUERY = """
       FROM activities a CROSS JOIN box
       WHERE a.user_id=:account_id AND a.track_geometry IS NOT NULL
         AND a.track_geometry && box.geom
+        AND (CAST(:before AS bigint) IS NULL OR a.id < CAST(:before AS bigint))
         AND (/* ACTIVITY_FILTER */)
       ORDER BY a.id DESC LIMIT :limit
     ),
     clipped AS (
       SELECT candidates.id,candidates.name,candidates.date,candidates.source_points,
         CASE WHEN candidates.source_points<=:max_source_points THEN
-          ST_Simplify(ST_ClipByBox2D(candidates.track_geometry,box.geom::box2d),:tolerance)
+          ST_Simplify(ST_ClipByBox2D(candidates.track_geometry,box.geom::box2d),:tolerance,true)
         END AS geom
       FROM candidates CROSS JOIN box
     )
-    SELECT id,name,date,COALESCE(ST_NPoints(geom),source_points) AS point_count,
+    SELECT id,name,date,ST_IsEmpty(geom) AS empty,COALESCE(ST_NPoints(geom),source_points) AS point_count,
       CASE WHEN source_points<=:max_source_points AND NOT ST_IsEmpty(geom) AND ST_NPoints(geom)<=:max_points
         THEN ST_AsGeoJSON(geom,6) END AS geometry_json
     FROM clipped ORDER BY id DESC
@@ -726,7 +860,7 @@ _MISSING_NODE_QUERY = """
       CROSS JOIN box
       WHERE sn.dataset_id=ANY(:dataset_ids) AND n.point && box.geom::geography
         AND ST_Covers(box.geom,n.point::geometry)
-        AND NOT EXISTS (
+        AND /* NODE_MATCH */ (
           SELECT 1 FROM source_node_contributions c
           JOIN activity_sources src ON src.account_id=c.account_id AND src.id=c.source_id
             AND src.revision=c.source_revision AND src.status='succeeded' AND src.activity_id IS NOT NULL

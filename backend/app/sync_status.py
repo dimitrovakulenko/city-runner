@@ -179,11 +179,18 @@ def _status_snapshot(db, account_id: str, deadline: float, token: str) -> dict:
             import_times.append(row["last_import_at"])
 
     _set_budget(db, deadline)
-    candidate_sql = track_may_touch_dataset_sql("activity.track_geometry", "active.id")
+    # For interactive status requests, LLVM compilation can consume the whole work budget.
+    db.execute(text("SET LOCAL jit=off"))
+    candidate_sql = track_may_touch_dataset_sql("source.track_envelope", "active.id", city_relation="city_envelopes")
     coverage = db.execute(text("""WITH active AS (
             SELECT id FROM map_datasets WHERE status='active' AND coverage_mode='complete'
-        ), imported AS (
-            SELECT source.id, source.revision,source.activity_id FROM activity_sources source
+        ), city_envelopes AS MATERIALIZED (
+            SELECT city.dataset_id,ST_Envelope(city.boundary) AS boundary
+            FROM cities city JOIN active ON active.id=city.dataset_id
+        ), imported AS MATERIALIZED (
+            SELECT source.id, source.revision,source.activity_id,
+                ST_Envelope(activity.track_geometry) AS track_envelope FROM activity_sources source
+            JOIN activities activity ON activity.user_id=source.account_id AND activity.id=source.activity_id
             JOIN jobs ingestion ON ingestion.account_id=source.account_id AND ingestion.kind='process_upload'
               AND ingestion.dedupe_key=concat('upload:',source.id::text,chr(58),'r',source.revision::text)
             WHERE source.account_id=:account AND source.source_kind IN ('gpx','fit')
@@ -199,8 +206,7 @@ def _status_snapshot(db, account_id: str, deadline: float, token: str) -> dict:
               count(*) FILTER (WHERE active.id IS NOT NULL AND (applicability.applicable IS TRUE OR
                 (applicability.applicable IS NULL AND {candidate_sql})) AND
                   (run.status IS DISTINCT FROM 'succeeded' OR match_job.status IS DISTINCT FROM 'succeeded')) AS pending_count
-            FROM imported source CROSS JOIN (SELECT count(*) FROM active) active_total
-            JOIN activities activity ON activity.user_id=:account AND activity.id=source.activity_id
+            FROM imported source
             LEFT JOIN active ON TRUE
             LEFT JOIN source_dataset_applicability applicability ON applicability.account_id=:account
               AND applicability.source_id=source.id AND applicability.source_revision=source.revision
@@ -212,7 +218,7 @@ def _status_snapshot(db, account_id: str, deadline: float, token: str) -> dict:
               AND match_job.payload->>'source_id'=source.id::text
               AND match_job.payload->>'source_revision'=source.revision::text
               AND match_job.payload->>'dataset_id'=active.id::text
-            GROUP BY source.id, active_total.count
+            GROUP BY source.id
         )
         SELECT count(*) FILTER (WHERE active_count=0) AS unavailable,
           count(*) FILTER (WHERE active_count>0 AND failed_count>0) AS failed,

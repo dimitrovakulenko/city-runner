@@ -161,6 +161,7 @@ class CityGeographyProvider:
             raise CityGeographyError("invalid_city_provider_configuration")
         self.overpass_url = overpass_url
         self.transport = transport
+        self.bytes_downloaded = 0
 
     def _fetch(self, url: str, limit: int, query: str | None = None) -> bytes:
         deadline = time.monotonic() + NETWORK_TIMEOUT_SECONDS
@@ -169,23 +170,26 @@ class CityGeographyProvider:
                               transport=self.transport, headers={"User-Agent": "CityRunner-development-geography/1.0", "Accept-Encoding": "identity"}) as client:
                 with client.stream("POST" if query is not None else "GET", url,
                                    data={"data": query} if query is not None else None) as response:
-                    if response.status_code == 429:
-                        raise CityGeographyError("city_provider_rate_limited")
-                    if response.status_code != 200:
-                        raise CityGeographyError("city_provider_unavailable")
-                    if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
-                        raise CityGeographyError("invalid_city_provider_response")
-                    length = response.headers.get("content-length")
-                    if length is not None and (len(length) > 20 or not length.isdigit() or int(length) > limit):
-                        raise CityGeographyError("city_provider_response_limit")
-                    chunks = bytearray()
-                    for chunk in response.iter_raw(chunk_size=64 * 1024):
-                        if time.monotonic() > deadline:
-                            raise CityGeographyError("city_provider_timeout")
-                        if len(chunks) + len(chunk) > limit:
+                    try:
+                        if response.status_code == 429:
+                            raise CityGeographyError("city_provider_rate_limited")
+                        if response.status_code != 200:
+                            raise CityGeographyError("city_provider_unavailable")
+                        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                            raise CityGeographyError("invalid_city_provider_response")
+                        length = response.headers.get("content-length")
+                        if length is not None and (len(length) > 20 or not length.isdigit() or int(length) > limit):
                             raise CityGeographyError("city_provider_response_limit")
-                        chunks.extend(chunk)
-                    return bytes(chunks)
+                        chunks = bytearray()
+                        for chunk in response.iter_raw(chunk_size=64 * 1024):
+                            if time.monotonic() > deadline:
+                                raise CityGeographyError("city_provider_timeout")
+                            if len(chunks) + len(chunk) > limit:
+                                raise CityGeographyError("city_provider_response_limit")
+                            chunks.extend(chunk)
+                        return bytes(chunks)
+                    finally:
+                        self.bytes_downloaded += response.num_bytes_downloaded
         except httpx.TimeoutException as error:
             raise CityGeographyError("city_provider_timeout") from error
         except httpx.HTTPError as error:

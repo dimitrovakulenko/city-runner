@@ -32,7 +32,11 @@ function isResponse(value: unknown): value is CoveragePreparationResponse {
     (response.state === 'ready' || response.state === 'pending' || response.state === 'failed' || response.state === 'unsupported') &&
     [response.pending_sources, response.failed_sources, response.unsupported_sources].every((count) => Number.isInteger(count) && count >= 0) &&
     Array.isArray(response.cities) && response.cities.length <= 20 && response.cities.every(isCity) &&
-    new Set(response.cities.map((city) => city.osm_relation_id)).size === response.cities.length && typeof response.cities_truncated === 'boolean';
+    new Set(response.cities.map((city) => city.osm_relation_id)).size === response.cities.length && typeof response.cities_truncated === 'boolean' &&
+    (response.provider_limit_reached === undefined || typeof response.provider_limit_reached === 'boolean') &&
+    (response.countries === undefined || Array.isArray(response.countries) && response.countries.length <= 20 &&
+      response.countries.every(country => country && typeof country.country_code === 'string' && /^[A-Z]{2}$/.test(country.country_code) &&
+        ['queued', 'fetching', 'failed'].includes(country.state) && (country.error === null || typeof country.error === 'string')));
 }
 
 export class CoveragePreparationStore {

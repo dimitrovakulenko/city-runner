@@ -1,12 +1,12 @@
 import { activityFiltersMatch, canonicalizeActivityFilters, ApiError } from './api/client';
 import type { ApiErrorKind } from './api/client';
 import type { ActivityFilters } from './api/generated';
-import type { CoverageScope, GpxFile, ExploreApi } from './api/explore';
+import type { CoverageScope, GpxFile, ExploreApi, MapLayers } from './api/explore';
 import type { MapResponse, ProgressResponse, UploadResponse, UploadStatusResponse } from './api/generated';
 
 export type LoadState = 'idle' | 'loading' | 'ready' | 'empty' | 'offline' | 'sign-in-required' | 'error';
 export type Rule = 'normal' | 'strict';
-export interface Viewport { bbox: [number, number, number, number]; zoom: number }
+export interface Viewport { bbox: [number, number, number, number]; zoom: number; layers?: MapLayers }
 export interface UploadItem extends UploadStatusResponse {
   fileName: string;
   duplicate: boolean;
@@ -57,6 +57,7 @@ export class ExploreStore {
   private networkRevision = 0;
   private connected = true;
   private accountController = new AbortController();
+  private mapController = new AbortController();
   private foregroundPolls = 0;
   private operationGeneration = 0;
   private pollOwner: number | null = null;
@@ -76,6 +77,11 @@ export class ExploreStore {
     this.state = { ...this.state, ...patch };
     for (const listener of this.listeners) listener(this.state);
   }
+  private nextMapRequest(): number {
+    this.mapController.abort();
+    this.mapController = new AbortController();
+    return ++this.mapRequest;
+  }
   private clearForExpiredSession(): void {
     this.reset();
     this.update({ mapStatus: 'sign-in-required', progressStatus: 'sign-in-required',
@@ -83,7 +89,7 @@ export class ExploreStore {
   }
 
   reset(): void {
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.accountRevision++;
     this.selectionRevision++;
@@ -100,20 +106,20 @@ export class ExploreStore {
   }
 
   invalidateViewport(): void {
-    this.mapRequest++;
+    this.nextMapRequest();
     if (this.viewportChangePending) return;
     this.viewportChangePending = true;
     if (!this.connected) { this.update({ mapStatus: 'offline' }); return; }
-    this.update({ map: null, mapStatus: 'loading', mapError: null });
+    this.update({ mapStatus: 'loading', mapError: null });
   }
 
   focusCoordinates(longitude: number, latitude: number, zoom = 18): void {
     const span = 0.0015;
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.viewportChangePending = false;
     this.update({ viewport: { bbox: [longitude - span, latitude - span, longitude + span, latitude + span], zoom },
-      ...(this.connected ? { map: null, mapStatus: 'loading' as const, mapError: null } : { mapStatus: 'offline' as const }) });
+      ...(this.connected ? { mapStatus: 'loading' as const, mapError: null } : { mapStatus: 'offline' as const }) });
   }
 
   async retry(): Promise<void> {
@@ -129,6 +135,7 @@ export class ExploreStore {
 
   async refreshAfterCorrection(): Promise<void> {
     if (!this.connected) return;
+    this.update({ map: null });
     if (this.state.viewport) await this.refreshViewport(this.state.viewport);
     else await this.refreshProgress();
   }
@@ -146,20 +153,25 @@ export class ExploreStore {
     return refreshed && account === this.accountRevision && selection === this.selectionRevision && network === this.networkRevision && this.connected;
   }
 
-  async refreshViewport(viewport: Viewport): Promise<void> {
+  async refreshViewport(viewport: Viewport, refreshProgress = true): Promise<void> {
     this.viewportChangePending = false;
     if (!this.connected) {
       this.update({ viewport, mapStatus: 'offline', progressStatus: 'offline' });
       return;
     }
-    this.update({ viewport, map: null, mapStatus: 'loading', progressStatus: 'loading', mapError: null, progressError: null });
-    const mapRequest = ++this.mapRequest;
+    if (!refreshProgress && ['ready', 'loading'].includes(this.state.progressStatus)) {
+      this.update({ viewport, mapStatus: 'loading', mapError: null });
+      await this.refreshMapOnly();
+      return;
+    }
+    this.update({ viewport, mapStatus: 'loading', progressStatus: 'loading', mapError: null, progressError: null });
+    const mapRequest = this.nextMapRequest();
     const progressRequest = ++this.progressRequest;
     const accountRevision = this.accountRevision;
     const selectionRevision = this.selectionRevision;
     const { rule, filters, coverageScope } = this.state;
     await Promise.all([
-      this.api.getMap(viewport.bbox, viewport.zoom, rule, this.accountController.signal, filters, coverageScope).then((map) => {
+      this.api.getMap(viewport.bbox, viewport.zoom, rule, this.mapController.signal, filters, coverageScope, viewport.layers).then((map) => {
         if (mapRequest !== this.mapRequest || accountRevision !== this.accountRevision || selectionRevision !== this.selectionRevision || !this.connected) return;
         if (!activityFiltersMatch(map.filters, filters) || (map.coverage_scope ?? 'lifetime') !== coverageScope) {
           this.update({ map: null, mapStatus: 'error', mapError: 'The map response did not match the selected activity filters and coverage scope.' }); return;
@@ -216,7 +228,7 @@ export class ExploreStore {
   setRule(rule: Rule): void {
     if (rule === this.state.rule) return;
     this.selectionRevision++;
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.update({ rule, map: null, progress: null, mapStatus: 'loading', progressStatus: 'loading', mapError: null, progressError: null });
     if (!this.connected) this.update({ mapStatus: 'offline', progressStatus: 'offline' });
@@ -228,7 +240,7 @@ export class ExploreStore {
     const canonical = canonicalizeActivityFilters(filters);
     if (JSON.stringify(canonical) === JSON.stringify(this.state.filters)) return;
     this.selectionRevision++;
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.update({ filters: canonical, map: null, progress: null,
       mapStatus: this.connected ? 'loading' : 'offline', progressStatus: this.connected ? 'loading' : 'offline', mapError: null, progressError: null });
@@ -241,7 +253,7 @@ export class ExploreStore {
   setCoverageScope(coverageScope: CoverageScope): void {
     if (coverageScope === this.state.coverageScope) return;
     this.selectionRevision++;
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.update({ coverageScope, map: null, progress: null,
       mapStatus: this.connected ? 'loading' : 'offline', progressStatus: this.connected ? 'loading' : 'offline', mapError: null, progressError: null });
@@ -255,7 +267,7 @@ export class ExploreStore {
     if (online === this.connected) return;
     this.connected = online;
     this.networkRevision++;
-    this.mapRequest++;
+    this.nextMapRequest();
     this.progressRequest++;
     this.operationGeneration++;
     this.pollOwner = null;
@@ -359,13 +371,13 @@ export class ExploreStore {
   private async refreshMapOnly(): Promise<boolean> {
     const viewport = this.state.viewport;
     if (!viewport || this.viewportChangePending || !this.connected) return false;
-    const request = ++this.mapRequest;
+    const request = this.nextMapRequest();
     const revision = this.accountRevision;
     const selectionRevision = this.selectionRevision;
     const networkRevision = this.networkRevision;
     const { filters, coverageScope, rule } = this.state;
     try {
-      const map = await this.api.getMap(viewport.bbox, viewport.zoom, rule, this.accountController.signal, filters, coverageScope);
+      const map = await this.api.getMap(viewport.bbox, viewport.zoom, rule, this.mapController.signal, filters, coverageScope, viewport.layers);
       if (request !== this.mapRequest || revision !== this.accountRevision || selectionRevision !== this.selectionRevision || networkRevision !== this.networkRevision || !this.connected || this.viewportChangePending) return false;
       if (!activityFiltersMatch(map.filters, filters) || (map.coverage_scope ?? 'lifetime') !== coverageScope) {
         this.update({ mapStatus: 'error', mapError: 'The map response did not match the selected activity filters and coverage scope.' }); return false;

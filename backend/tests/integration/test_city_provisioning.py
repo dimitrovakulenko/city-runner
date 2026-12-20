@@ -20,6 +20,8 @@ from backend.app.city_provisioning import (
     _enroll_existing_sources,
     _enqueue_country_page,
     _country_task_key,
+    _finish_public_request,
+    _prepare_one_owner_step,
     _perform_public_request,
     _provider_versions,
     _world_candidate_countries,
@@ -129,6 +131,63 @@ class CityProvisioningPostgisTests(unittest.TestCase):
             os.environ.pop("MAP_IMPORT_STORAGE_ROOT", None)
         else:
             os.environ["MAP_IMPORT_STORAGE_ROOT"] = self.previous_storage
+
+    def test_public_reservation_refunds_unused_bytes_on_failure(self):
+        key = 'world:refund:' + uuid.uuid4().hex
+        token = uuid.uuid4().hex
+        with self.engine.begin() as db:
+            previous = dict(db.execute(text("SELECT * FROM city_provider_admission WHERE singleton=TRUE")).mappings().one())
+            day = previous["utc_day"]
+            db.execute(text("""INSERT INTO city_public_tasks(task_key,task_kind,status,attempts,lease_token,leased_until)
+                VALUES (:key,'world','running',1,:token,clock_timestamp()+interval '1 minute')"""),
+                {"key": key, "token": token})
+            db.execute(text("""UPDATE city_provider_admission SET bytes_reserved=17000000,
+                active_task_key=:key,active_lease_token=:token,active_lease_until=clock_timestamp()+interval '1 minute'
+                WHERE singleton=TRUE"""), {"key": key, "token": token})
+        try:
+            _finish_public_request(self.engine, {"task_key": key, "lease_token": token,
+                "max_bytes": 16000000, "reserved_day": day}, error_code="invalid_city_provider_response",
+                downloaded=1234)
+            with self.engine.connect() as db:
+                status = db.execute(text("SELECT status FROM city_public_tasks WHERE task_key=:key"), {"key": key}).scalar_one()
+                charged = db.execute(text("SELECT bytes_reserved,active_task_key FROM city_provider_admission WHERE singleton=TRUE")).one()
+                self.assertEqual(status, "queued")
+                self.assertEqual(tuple(charged), (1001234, None))
+        finally:
+            with self.engine.begin() as db:
+                db.execute(text("DELETE FROM city_public_tasks WHERE task_key=:key"), {"key": key})
+                db.execute(text("""UPDATE city_provider_admission SET bytes_reserved=:bytes_reserved,
+                    active_task_key=:active_task_key,active_lease_token=:active_lease_token,
+                    active_lease_until=:active_lease_until WHERE singleton=TRUE"""), previous)
+
+    def test_local_polygon_candidates_skip_country_catalog(self):
+        from backend.app.city_boundary_index import import_boundaries, find_local_cities
+        with self.engine.begin() as db:
+            before = db.execute(text("SELECT revision FROM city_boundary_index_state WHERE singleton=TRUE")).scalar_one()
+            wkb = db.execute(text("SELECT encode(ST_AsBinary(ST_MakeEnvelope(-0.01,-0.01,0.01,0.01,4326)),'hex')")).scalar_one()
+        path = Path(self.tmp.name) / "local-boundaries.jsonl"
+        path.write_text(json.dumps({"country_code": "BE", "relation_id": 900, "admin_level": 8,
+            "name": "Synthetic City", "geometry_wkb": wkb, "source_version": "test"}) + "\n")
+        try:
+            self.assertEqual(import_boundaries(self.engine, path)["updated"], 1)
+            self.assertEqual(import_boundaries(self.engine, path)["updated"], 0)
+            with self.engine.connect() as db:
+                candidates, remaining = find_local_cities(db, [[0.002, 0.001], [1, 1]], {"BE": [8]})
+                self.assertEqual([city["relation_id"] for city in candidates], [900])
+                self.assertEqual(remaining, [[1, 1]])
+            self.assertTrue(_enroll_existing_sources(self.engine))
+            self.assertTrue(_prepare_one_owner_step(self.engine))
+            with self.engine.connect() as db:
+                self.assertEqual(db.execute(text("SELECT phase FROM activity_preparation_requests WHERE account_id=:account"),
+                    {"account": self.account}).scalar_one(), "city")
+                self.assertEqual(db.execute(text("SELECT relation_id FROM activity_preparation_cities WHERE account_id=:account"),
+                    {"account": self.account}).scalar_one(), 900)
+                self.assertEqual(db.execute(text("SELECT count(*) FROM activity_preparation_countries WHERE account_id=:account"),
+                    {"account": self.account}).scalar_one(), 0)
+        finally:
+            with self.engine.begin() as db:
+                db.execute(text("DELETE FROM city_boundary_index WHERE country_code='BE' AND relation_id=900"))
+                db.execute(text("UPDATE city_boundary_index_state SET revision=:before WHERE singleton=TRUE"), {"before": before})
 
     def _set_policy_request(self, country, state='unsupported', old_levels=None):
         with self.engine.begin() as db:
@@ -638,6 +697,39 @@ class CityProvisioningPostgisTests(unittest.TestCase):
             db.execute(text("DELETE FROM activities WHERE user_id=:account"), {"account": other})
             db.execute(text("DELETE FROM accounts WHERE id=:account"), {"account": other})
         self.assertEqual(tuple(states), ("pending", "queued", 0))
+
+    def test_retry_queues_all_failed_sources_and_reports_country_provider_error(self):
+        from backend.app.city_provisioning import get_coverage_preparation
+        profile = 'retry-all-' + uuid.uuid4().hex
+        with patch('backend.app.city_geography_provider.PROFILE_VERSION', profile):
+            try:
+                with self.engine.begin() as db:
+                    db.execute(text("""INSERT INTO activities
+                        (id,user_id,name,date,activity_type,processed,unmapped_points,tracks,timestamps)
+                        SELECT :activity+n,:account,'Retry sample','2026-10-13','run',FALSE,0,'[]'::json,'[]'::json
+                        FROM generate_series(1,21) n"""), {"activity": self.activity_id, "account": self.account})
+                    db.execute(text("""INSERT INTO activity_sources(account_id,activity_id,source_kind,status)
+                        SELECT user_id,id,'gpx','succeeded' FROM activities WHERE user_id=:account AND id<>:activity"""),
+                        {"account": self.account, "activity": self.activity_id})
+                    db.execute(text("""INSERT INTO activity_preparation_requests(account_id,source_id,source_revision,state,phase)
+                        SELECT account_id,id,revision,'failed','done' FROM activity_sources
+                        WHERE account_id=:account AND id<>:source"""), {"account": self.account, "source": self.source_id})
+                    db.execute(text("UPDATE activity_preparation_requests SET state='failed',phase='done' WHERE account_id=:account"),
+                               {"account": self.account})
+                    _enqueue_country_page(db, self.account, self.source_id, 1, ['BE'], None)
+                    db.execute(text("""UPDATE city_public_tasks SET status='failed',attempts=5,safe_error='invalid_city_provider_response'
+                        WHERE task_key=(SELECT task_key FROM activity_preparation_countries WHERE account_id=:account)"""),
+                        {"account": self.account})
+                    before = get_coverage_preparation(db, self.account)
+                    self.assertEqual(before['countries'], [{"country_code": "BE", "state": "failed", "error": "invalid_city_provider_response"}])
+                    retry_coverage_preparation(db, self.account)
+                    after = get_coverage_preparation(db, self.account)
+                    self.assertEqual((after['failed_sources'], after['pending_sources']), (0, 22))
+                    self.assertEqual(after['countries'][0]['state'], 'queued')
+            finally:
+                with self.engine.begin() as db:
+                    db.execute(text('DELETE FROM activity_preparation_countries WHERE account_id=:account'), {'account': self.account})
+                    db.execute(text('DELETE FROM city_public_tasks WHERE task_key LIKE :pattern'), {'pattern': '%:' + profile + '%'})
 
     def test_disabling_provider_reconciles_processed_flag_after_matching(self):
         with self.engine.begin() as db:

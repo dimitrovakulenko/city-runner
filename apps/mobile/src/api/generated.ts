@@ -74,10 +74,18 @@ export type MapResponse = {
   tracks: Array<TrackFeature>;
   streets: Array<StreetFeature>;
   missing_nodes: Array<MissingNode>;
+  visited_nodes?: Array<MissingNode>;
+  activity_locations?: Array<ActivityLocation>;
   node_state: "ready" | "pending" | "not-requested" | "geography_pending";
   limits: MapLimits;
   filters?: ActivityFilters;
   coverage_scope?: "lifetime" | "filtered";
+};
+
+export type TrackPage = {
+  tracks: Array<TrackFeature>;
+  next_cursor: string | null;
+  truncated: boolean;
 };
 
 export type ProgressResponse = {
@@ -142,20 +150,33 @@ export type CityPage = {
   total: number;
 };
 
+export type VisitedCityPage = {
+  items: Array<VisitedCityItem>;
+  page: number;
+  page_size: number;
+  total: number;
+};
+
 export type StreetPage = {
   dataset_id: string;
   city_id: string;
   dataset_state: "active" | "importing" | "retired";
   rule: "normal" | "strict";
   coverage: DatasetCoverage;
-  filter: "all" | "incomplete" | "partial" | "completed" | "nearly-complete";
+  filter: "all" | "incomplete" | "missing" | "partial" | "completed" | "nearly-complete";
   filter_applied: boolean;
-  sort: "name" | "completion-desc" | "completion-asc" | "remaining-asc";
+  sort: "name" | "status" | "completion-desc" | "completion-asc" | "remaining-asc";
   sort_applied: boolean;
   items: Array<StreetItem>;
   page: number;
   page_size: number;
   total: number;
+};
+
+export type StreetHighlightPage = {
+  items: Array<StreetHighlight>;
+  total: number;
+  truncated: boolean;
 };
 
 export type StreetDetail = {
@@ -300,6 +321,11 @@ export type RoutePage = {
   offset: number;
 };
 
+export type RouteSuggestions = {
+  start_offset_m: number;
+  items: Array<RouteSuggestion>;
+};
+
 export type RouteGeometry = {
   type: "LineString";
   coordinates: Array<[number, number]>;
@@ -406,6 +432,12 @@ export type CoveragePreparationCity = {
   error: string | null;
 };
 
+export type CoveragePreparationCountry = {
+  country_code: string;
+  state: "queued" | "fetching" | "failed";
+  error: string | null;
+};
+
 export type CoveragePreparationResponse = {
   enabled: boolean;
   state: "ready" | "pending" | "failed" | "unsupported";
@@ -414,6 +446,8 @@ export type CoveragePreparationResponse = {
   unsupported_sources: number;
   cities: Array<CoveragePreparationCity>;
   cities_truncated: boolean;
+  countries?: Array<CoveragePreparationCountry>;
+  provider_limit_reached?: boolean;
 };
 
 export type AnalyticsBoard = {
@@ -446,6 +480,12 @@ export type AnalyticsHandoff = {
 
 export type AnalyticsTemplateRequest = {
   template: "activity" | "exploration" | "next-streets" | "blank";
+};
+
+export type ActivityLocation = {
+  longitude: number;
+  latitude: number;
+  activity_count: number;
 };
 
 export type CityItem = {
@@ -537,6 +577,8 @@ export type MapLimits = {
   cities: LayerLimit;
   points: LayerLimit;
   geometry_bytes: LayerLimit;
+  visited_nodes?: LayerLimit;
+  activity_locations?: LayerLimit;
 };
 
 export type MissingNode = {
@@ -574,6 +616,13 @@ export type RemainingNode = {
   latitude: number;
 };
 
+export type RouteSuggestion = {
+  target_m: number;
+  distance_m: number;
+  new_nodes: number;
+  geometry: RouteGeometry;
+};
+
 export type StreetFeature = {
   street_id: string;
   way_id: string;
@@ -587,6 +636,13 @@ export type StreetFeature = {
   manual_completed: boolean;
   manual_reason: string | null;
   effective_completed: boolean | null;
+};
+
+export type StreetHighlight = {
+  street_id: string;
+  way_id: string;
+  state: "complete" | "partial" | "missing";
+  geometry: Record<string, unknown>;
 };
 
 export type StreetItem = {
@@ -651,4 +707,16 @@ export type TrackFeature = {
   name: string;
   date: string;
   geometry: Record<string, unknown>;
+};
+
+export type VisitedCityItem = {
+  id: string;
+  dataset_id: string;
+  name: string;
+  bounds: [number, number, number, number];
+  coverage_state: "ready" | "pending" | "failed";
+  visited_nodes: number | null;
+  eligible_nodes: number | null;
+  completed_streets: number | null;
+  eligible_streets: number | null;
 };

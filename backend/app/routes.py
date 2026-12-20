@@ -136,6 +136,18 @@ class RoutePage(BaseModel):
     offset: int
 
 
+class RouteSuggestion(BaseModel):
+    target_m: int
+    distance_m: float
+    new_nodes: int
+    geometry: RouteGeometry
+
+
+class RouteSuggestions(BaseModel):
+    start_offset_m: float
+    items: list[RouteSuggestion]
+
+
 def _finite_number(value: Any, *, minimum: float = 0.0) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < minimum:
         raise ValueError("invalid route number")
@@ -322,6 +334,14 @@ def create_routes_router(engine: Engine, current_user: Callable[..., str],
     @router.post("/api/routes/preview", response_model=RoutePreviewResponse)
     def preview(body: RoutePreviewRequest, account_id: str = Depends(current_user)):
         return _calculate_route(engine, [list(p) for p in body.waypoints], body.client_revision, routing_provider)
+
+    @router.get("/api/routes/suggestions", response_model=RouteSuggestions)
+    def suggestions(longitude: float = Query(ge=-180, le=180),
+                    latitude: float = Query(ge=-85, le=85),
+                    target_m: int = Query(ge=500, le=50000),
+                    account_id: str = Depends(current_user)):
+        from backend.app.route_suggestions import suggest_routes
+        return suggest_routes(engine, account_id, (longitude, latitude), target_m)
 
     @router.get("/api/routes", response_model=RoutePage)
     def list_routes(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, le=MAX_CLIENT_REVISION),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -19,8 +20,8 @@ MAX_PAGE_SIZE = 100
 DEFAULT_PAGE_SIZE = 50
 STATEMENT_TIMEOUT_MS = 1500
 Rule = Literal["normal", "strict"]
-StreetFilter = Literal["all", "incomplete", "partial", "completed", "nearly-complete"]
-StreetSort = Literal["name", "completion-desc", "completion-asc", "remaining-asc"]
+StreetFilter = Literal["all", "incomplete", "missing", "partial", "completed", "nearly-complete"]
+StreetSort = Literal["name", "status", "completion-desc", "completion-asc", "remaining-asc"]
 
 
 class DatasetCoverage(BaseModel):
@@ -63,6 +64,25 @@ class CityPage(BaseModel):
     total: int
 
 
+class VisitedCityItem(BaseModel):
+    id: str
+    dataset_id: str
+    name: str
+    bounds: tuple[float, float, float, float]
+    coverage_state: Literal["ready", "pending", "failed"]
+    visited_nodes: int | None
+    eligible_nodes: int | None
+    completed_streets: int | None
+    eligible_streets: int | None
+
+
+class VisitedCityPage(BaseModel):
+    items: list[VisitedCityItem]
+    page: int
+    page_size: int
+    total: int
+
+
 class StreetItem(BaseModel):
     id: str
     dataset_id: str
@@ -91,6 +111,19 @@ class StreetPage(BaseModel):
     page: int
     page_size: int
     total: int
+
+
+class StreetHighlight(BaseModel):
+    street_id: str
+    way_id: str
+    state: Literal["complete", "partial", "missing"]
+    geometry: dict[str, Any]
+
+
+class StreetHighlightPage(BaseModel):
+    items: list[StreetHighlight]
+    total: int
+    truncated: bool
 
 
 class RemainingNode(BaseModel):
@@ -140,6 +173,33 @@ class ContributionPage(BaseModel):
 
 def create_explorer_router(engine: Engine, current_user: Callable[..., str]) -> APIRouter:
     router = APIRouter()
+
+    @router.get("/api/visited-cities", response_model=VisitedCityPage)
+    def visited_cities(rule: Rule = Query("normal"), page: int = Query(1, ge=1, le=1_000_000),
+                       page_size: int = Query(10, ge=1, le=20), account_id: str = Depends(current_user)):
+        with _snapshot(engine) as db:
+            params = {"account_id": account_id, "limit": page_size, "offset": (page - 1) * page_size}
+            rows = db.execute(text(_VISITED_CITY_QUERY + """
+                SELECT city.id,city.dataset_id,city.name,count(*) OVER() AS total,
+                  ST_XMin(Box2D(city.boundary)) AS west,ST_YMin(Box2D(city.boundary)) AS south,
+                  ST_XMax(Box2D(city.boundary)) AS east,ST_YMax(Box2D(city.boundary)) AS north
+                FROM visited JOIN cities city ON city.dataset_id=visited.dataset_id AND city.id=visited.city_id
+                ORDER BY visited.node_count DESC,lower(city.name),city.dataset_id,city.id LIMIT :limit OFFSET :offset"""), params).mappings().all()
+            total = int(rows[0]["total"]) if rows else int(db.execute(text(_VISITED_CITY_QUERY + "SELECT count(*) FROM visited"), params).scalar_one())
+            items = []
+            for dataset_id in dict.fromkeys(row["dataset_id"] for row in rows):
+                dataset_rows = [row for row in rows if row["dataset_id"] == dataset_id]
+                coverage = _coverage(db, account_id, dataset_id, _dataset(db, dataset_id))
+                progress = _city_progress(db, account_id, dataset_id, [row["id"] for row in dataset_rows], rule) if coverage.status == "ready" else {}
+                for row in dataset_rows:
+                    stats = progress.get(row["id"], {})
+                    items.append(VisitedCityItem(id=str(row["id"]), dataset_id=str(dataset_id), name=row["name"],
+                        bounds=(row["west"], row["south"], row["east"], row["north"]), coverage_state=coverage.status,
+                        visited_nodes=stats.get("visited_nodes"), eligible_nodes=stats.get("eligible_nodes"),
+                        completed_streets=stats.get("completed_streets"), eligible_streets=stats.get("eligible_streets")))
+            order = {(str(row["dataset_id"]), str(row["id"])): index for index, row in enumerate(rows)}
+            items.sort(key=lambda item: order[(item.dataset_id, item.id)])
+        return VisitedCityPage(items=items, page=page, page_size=page_size, total=total)
 
     @router.get("/api/cities", response_model=CityPage)
     def cities(
@@ -220,6 +280,49 @@ def create_explorer_router(engine: Engine, current_user: Callable[..., str]) -> 
                           filter=filter, filter_applied=ready or filter == "all",
                           sort=sort, sort_applied=ready or sort == "name",
                           items=items, page=page, page_size=page_size, total=total)
+
+    @router.get("/api/cities/{city_id}/street-highlights", response_model=StreetHighlightPage)
+    def street_highlights(
+        city_id: int = Path(ge=1, le=MAX_BIGINT),
+        dataset_id: int = Query(ge=1, le=MAX_BIGINT),
+        rule: Rule = Query("normal"),
+        filter: StreetFilter = Query("all"),
+        q: str | None = Query(None, max_length=200),
+        account_id: str = Depends(current_user),
+    ):
+        with _snapshot(engine) as db:
+            dataset = _dataset(db, dataset_id)
+            _city(db, dataset_id, city_id)
+            if _coverage(db, account_id, dataset_id, dataset).status != "ready":
+                return StreetHighlightPage(items=[], total=0, truncated=False)
+            rows = db.execute(text(_STREET_SELECT_READY + """
+                SELECT id,effective_state,total FROM filtered ORDER BY id LIMIT 10000
+            """), {"dataset_id": dataset_id, "city_id": city_id, "account_id": account_id,
+                   "q": q or "", "filter": filter, "rule": rule}).mappings().all()
+            if not rows:
+                return StreetHighlightPage(items=[], total=0, truncated=False)
+            states = {row["id"]: row["effective_state"] for row in rows}
+            total = rows[0]["total"]
+            ways = db.execute(text(_STREET_HIGHLIGHT_GEOMETRY), {
+                "dataset_id": dataset_id, "city_id": city_id, "street_ids": list(states),
+            }).mappings().all()
+            items = []
+            points = 0
+            truncated = len(states) < total or len(ways) > 12000
+            for way in ways[:12000]:
+                if way["geometry_json"] is None:
+                    truncated = True
+                    continue
+                points += way["point_count"]
+                if points > 150000:
+                    truncated = True
+                    break
+                geometry = json.loads(way["geometry_json"])
+                if geometry["type"] not in ("LineString", "MultiLineString"):
+                    continue
+                items.append(StreetHighlight(street_id=str(way["street_id"]),
+                    way_id=str(way["way_id"]), state=states[way["street_id"]], geometry=geometry))
+        return StreetHighlightPage(items=items, total=total, truncated=truncated)
 
     @router.get("/api/streets/{street_id}", response_model=StreetDetail)
     def street_detail(
@@ -566,8 +669,7 @@ _CITY_LIST_QUERY = """
 """
 
 
-_MATCHED_NODES_SQL = """
-    SELECT DISTINCT contribution.node_id
+_MATCHED_NODES_FROM = """
     FROM source_node_contributions contribution
     JOIN activity_sources source ON source.account_id=contribution.account_id
       AND source.id=contribution.source_id AND source.revision=contribution.source_revision
@@ -581,7 +683,31 @@ _MATCHED_NODES_SQL = """
         AND applicability.source_id=contribution.source_id
         AND applicability.source_revision=contribution.source_revision
         AND applicability.dataset_id=contribution.dataset_id AND applicability.applicable=FALSE)
-    WHERE contribution.account_id=:account_id AND contribution.dataset_id=:dataset_id
+    WHERE contribution.account_id=:account_id
+"""
+
+_MATCHED_NODES_SQL = "SELECT DISTINCT contribution.node_id " + _MATCHED_NODES_FROM + " AND contribution.dataset_id=:dataset_id"
+
+_VISITED_CITY_QUERY = f"""
+    WITH matched AS MATERIALIZED (
+      SELECT DISTINCT contribution.dataset_id,contribution.node_id {_MATCHED_NODES_FROM}
+      AND EXISTS (SELECT 1 FROM map_datasets dataset WHERE dataset.id=contribution.dataset_id
+                  AND dataset.status='active' AND dataset.coverage_mode='complete')
+    ), touched AS (
+      SELECT street.dataset_id,street.city_id,matched.node_id
+      FROM matched JOIN street_nodes node ON node.dataset_id=matched.dataset_id AND node.osm_node_id=matched.node_id
+      JOIN streets street ON street.dataset_id=node.dataset_id AND street.id=node.street_id
+      UNION ALL
+      SELECT city.dataset_id,city.id,NULL::bigint FROM activity_preparation_cities preparation
+      JOIN activity_sources source ON source.account_id=preparation.account_id AND source.id=preparation.source_id
+        AND source.revision=preparation.source_revision AND source.status='succeeded' AND source.activity_id IS NOT NULL
+      JOIN cities city ON city.dataset_id=preparation.dataset_id AND city.osm_relation_id=preparation.relation_id
+      JOIN map_datasets dataset ON dataset.id=city.dataset_id AND dataset.status='active' AND dataset.coverage_mode='complete'
+      WHERE preparation.account_id=:account_id AND preparation.touched=TRUE
+    ), visited AS (
+      SELECT dataset_id,city_id,count(DISTINCT node_id) AS node_count
+      FROM touched GROUP BY dataset_id,city_id
+    )
 """
 
 
@@ -612,6 +738,7 @@ _STREET_SELECT_READY = f"""
     ), filtered AS (
       SELECT *,count(*) OVER() AS total FROM classified
       WHERE :filter='all' OR (:filter='completed' AND effective_state='complete')
+        OR (:filter='missing' AND effective_state='missing')
         OR (:filter='partial' AND manual_reason IS NULL AND state='partial')
         OR (:filter='incomplete' AND manual_reason IS NULL AND state IN ('partial','missing'))
         OR (:filter='nearly-complete' AND manual_reason IS NULL
@@ -623,13 +750,36 @@ _STREET_LIST_QUERY_READY = _STREET_SELECT_READY + """
     SELECT id,name,visited_nodes,eligible_nodes,threshold,state,manual_reason,
       (manual_reason IS NOT NULL) AS manual_completed,effective_state,total FROM filtered
     ORDER BY
+      CASE WHEN :sort='status' THEN CASE effective_state WHEN 'missing' THEN 0 WHEN 'partial' THEN 1 ELSE 2 END END,
       CASE WHEN :sort='completion-desc' THEN visited_nodes::numeric / eligible_nodes END DESC,
-      CASE WHEN :sort='completion-asc' THEN visited_nodes::numeric / eligible_nodes END ASC,
+      CASE WHEN :sort IN ('completion-asc','status') THEN visited_nodes::numeric / eligible_nodes END ASC,
       CASE WHEN :sort='remaining-asc' THEN eligible_nodes-visited_nodes END ASC,
       lower(name),id LIMIT :limit OFFSET :offset
 """
 
 _STREET_COUNT_READY = _STREET_SELECT_READY + "SELECT count(*) FROM filtered"
+
+_STREET_HIGHLIGHT_GEOMETRY = """
+    WITH candidates AS MATERIALIZED (
+      SELECT sw.street_id,sw.osm_way_id AS way_id,w.geometry,city.boundary
+      FROM street_ways sw
+      JOIN osm_ways w ON w.dataset_id=sw.dataset_id AND w.osm_way_id=sw.osm_way_id
+      JOIN cities city ON city.dataset_id=sw.dataset_id AND city.id=:city_id
+      WHERE sw.dataset_id=:dataset_id AND sw.street_id=ANY(:street_ids)
+      ORDER BY sw.street_id,sw.osm_way_id LIMIT 12001
+    ), clipped AS MATERIALIZED (
+      SELECT street_id,way_id,
+        CASE WHEN ST_NPoints(geometry)<=20000 THEN
+          CASE WHEN ST_Covers(boundary,geometry) THEN geometry
+               ELSE ST_CollectionExtract(ST_Intersection(geometry,boundary),2) END
+        END AS geom
+      FROM candidates
+    )
+    SELECT street_id,way_id,ST_NPoints(geom) AS point_count,
+      CASE WHEN NOT ST_IsEmpty(geom) AND ST_NPoints(geom)<=20000
+           THEN ST_AsGeoJSON(geom,6) END AS geometry_json
+    FROM clipped ORDER BY street_id,way_id
+"""
 
 _STREET_LIST_QUERY_PENDING = """
     SELECT s.id,s.display_name AS name,NULL::integer AS visited_nodes,NULL::integer AS eligible_nodes,

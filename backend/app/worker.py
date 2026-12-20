@@ -36,9 +36,9 @@ def run_once(engine: Engine, handlers: dict[str, Handler], *, lease_seconds: int
         return False
     job = claim(engine, lease_seconds=lease_seconds, kind=tuple(handlers))
     if job is None:
-        if process_city_provisioning_step(engine):
+        if process_map_task_step(engine):
             return True
-        return process_map_task_step(engine)
+        return process_city_provisioning_step(engine)
     handler = handlers[job["kind"]]
     try:
         if job["kind"] == "delete_private_object":

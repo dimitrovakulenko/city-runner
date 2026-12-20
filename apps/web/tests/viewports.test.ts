@@ -30,3 +30,10 @@ test('corrupt, nonfinite, out-of-range and inaccessible viewport storage falls b
   unavailable.write('alice', { center: [3, 51], zoom: Infinity });
   assert.equal(writes, 0);
 });
+
+test('world zoom is preserved across page reloads', () => {
+  const values = new Map<string, string>();
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value); } };
+  new BrowserViewports(storage).write('alice', { center: [0, 0], zoom: 1 });
+  assert.deepEqual(new BrowserViewports(storage).read('alice'), { center: [0, 0], zoom: 1 });
+});

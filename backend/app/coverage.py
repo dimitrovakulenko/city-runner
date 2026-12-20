@@ -85,15 +85,16 @@ def _dataset_applicability(db: Connection, *, account_id: str, source_id: int,
             SELECT ST_SetSRID(ST_MakePoint((point->>0)::double precision,
                 (point->>1)::double precision),4326) AS geom
             FROM jsonb_array_elements(CAST(:points AS jsonb)) AS item(point)
+        ), candidates AS (
+            SELECT city.boundary,sample.geom FROM cities city CROSS JOIN samples sample
+            WHERE city.dataset_id=:dataset_id
+              AND (abs(ST_X(sample.geom))>179.0 OR abs(ST_Y(sample.geom))>85.0
+                   OR city.boundary && ST_Expand(sample.geom,
+                  LEAST(180.0,0.00023/GREATEST(abs(cos(radians(ST_Y(sample.geom)))),0.000001)),
+                  0.00023))
         )
-        SELECT COALESCE(bool_or(ST_DWithin(city.boundary::geography,sample.geom::geography,25.0)),FALSE) AS applicable,
-               COALESCE(bool_or(ST_Covers(city.boundary,sample.geom)),FALSE) AS touched
-        FROM cities city CROSS JOIN samples sample
-        WHERE city.dataset_id=:dataset_id
-          AND (abs(ST_X(sample.geom))>179.0 OR abs(ST_Y(sample.geom))>85.0
-               OR city.boundary && ST_Expand(sample.geom,
-              LEAST(180.0,0.00023/GREATEST(abs(cos(radians(ST_Y(sample.geom)))),0.000001)),
-              0.00023))"""), {
+        SELECT EXISTS(SELECT 1 FROM candidates WHERE ST_DWithin(boundary::geography,geom::geography,25.0)) AS applicable,
+               EXISTS(SELECT 1 FROM candidates WHERE ST_Covers(boundary,geom)) AS touched"""), {
         "points": _points_json(points), "dataset_id": dataset_id,
     }).mappings().one()
     applicable, touched = bool(row["applicable"]), bool(row["touched"])
@@ -108,10 +109,10 @@ def _dataset_applicability(db: Connection, *, account_id: str, source_id: int,
     return applicable, touched
 
 
-def track_may_touch_dataset_sql(track_sql: str, dataset_sql: str) -> str:
+def track_may_touch_dataset_sql(track_sql: str, dataset_sql: str, *, city_relation: str = "cities") -> str:
     """Conservative indexed envelope test; exact sample checks still decide applicability."""
     return f"""({track_sql} IS NULL OR EXISTS (
-        SELECT 1 FROM cities candidate_city
+        SELECT 1 FROM {city_relation} candidate_city
         WHERE candidate_city.dataset_id={dataset_sql}
           AND (abs(ST_XMin(Box2D({track_sql}))) > 179.0
                OR abs(ST_XMax(Box2D({track_sql}))) > 179.0
@@ -268,7 +269,7 @@ def queue_source_coverage(db: Connection, *, account_id: str, source_id: int,
 
 
 def _live_summary(db: Connection, account_id: str, dataset_id: int) -> dict[str, Any]:
-    candidate_sql = track_may_touch_dataset_sql("activity.track_geometry", ":dataset_id")
+    candidate_sql = track_may_touch_dataset_sql("activity.track_envelope", ":dataset_id")
     dataset = db.execute(text("SELECT status,coverage_mode FROM map_datasets WHERE id=:id"), {
         "id": dataset_id,
     }).mappings().first()
@@ -276,13 +277,15 @@ def _live_summary(db: Connection, account_id: str, dataset_id: int) -> dict[str,
         return {"status": "pending", "dataset_id": str(dataset_id), "pending_sources": 0,
                 "failed_sources": 0, "visited_node_count": None, "unsupported_sample_count": None,
                 "progress_revision": 0}
-    counts = db.execute(text("""WITH current_sources AS (
+    counts = db.execute(text("""WITH owner_activities AS MATERIALIZED (
+            SELECT id, ST_Envelope(track_geometry) AS track_envelope
+            FROM activities WHERE user_id=:account_id
+        ), current_sources AS MATERIALIZED (
             SELECT source.id, source.revision, source.activity_id,
                    run.status AS run_status, job.status AS job_status,
                    run.unsupported_sample_count
             FROM activity_sources source
-            JOIN activities activity ON activity.user_id=source.account_id
-                AND activity.id=source.activity_id
+            JOIN owner_activities activity ON activity.id=source.activity_id
             LEFT JOIN coverage_source_runs run ON run.account_id=source.account_id
                 AND run.source_id=source.id AND run.source_revision=source.revision
                 AND run.dataset_id=:dataset_id
@@ -302,32 +305,15 @@ def _live_summary(db: Connection, account_id: str, dataset_id: int) -> dict[str,
                     SELECT activity_id,max(unsupported_sample_count) AS unsupported
                     FROM current_sources WHERE run_status='succeeded' AND job_status='succeeded'
                     GROUP BY activity_id
-               ) grouped),0) AS unsupported
+               ) grouped),0) AS unsupported,
+               CASE WHEN count(*) FILTER (WHERE run_status IS NULL OR run_status<>'succeeded'
+                    OR job_status IS DISTINCT FROM 'succeeded') = 0
+          THEN (SELECT count(DISTINCT contribution.node_id)
+                FROM source_node_contributions contribution JOIN current_sources source
+                  ON source.id=contribution.source_id AND source.revision=contribution.source_revision
+                WHERE contribution.account_id=:account_id AND contribution.dataset_id=:dataset_id) END AS visited
         FROM current_sources""".format(candidate_sql=candidate_sql)), {
             "account_id": account_id, "dataset_id": dataset_id}).mappings().one()
-    visited = db.execute(text("""SELECT count(DISTINCT contribution.node_id)
-        FROM source_node_contributions contribution
-        JOIN activity_sources source ON source.account_id=contribution.account_id
-            AND source.id=contribution.source_id AND source.revision=contribution.source_revision
-        WHERE contribution.account_id=:account_id AND contribution.dataset_id=:dataset_id
-          AND source.status='succeeded' AND source.activity_id IS NOT NULL
-          AND EXISTS (SELECT 1 FROM activities activity
-              WHERE activity.user_id=source.account_id AND activity.id=source.activity_id
-                AND (EXISTS (SELECT 1 FROM source_dataset_applicability applicability
-                    WHERE applicability.account_id=contribution.account_id
-                      AND applicability.source_id=contribution.source_id
-                      AND applicability.source_revision=contribution.source_revision
-                      AND applicability.dataset_id=contribution.dataset_id
-                      AND applicability.applicable IS TRUE)
-                  OR (NOT EXISTS (SELECT 1 FROM source_dataset_applicability applicability
-                    WHERE applicability.account_id=contribution.account_id
-                      AND applicability.source_id=contribution.source_id
-                      AND applicability.source_revision=contribution.source_revision
-                      AND applicability.dataset_id=contribution.dataset_id)
-                    AND {candidate_sql})))""".format(candidate_sql=track_may_touch_dataset_sql(
-                        "activity.track_geometry", "contribution.dataset_id"))), {
-        "account_id": account_id, "dataset_id": dataset_id,
-    }).scalar_one()
     failed = int(counts["failed"])
     pending = int(counts["pending"])
     if dataset["status"] != "active" or dataset["coverage_mode"] != "complete":
@@ -338,6 +324,7 @@ def _live_summary(db: Connection, account_id: str, dataset_id: int) -> dict[str,
         state = "pending"
     else:
         state = "ready"
+    visited = counts["visited"]
     version = db.execute(text("""SELECT progress_revision FROM account_dataset_coverage
         WHERE account_id=:account_id AND dataset_id=:dataset_id"""), {
         "account_id": account_id, "dataset_id": dataset_id,

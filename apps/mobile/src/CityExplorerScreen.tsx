@@ -5,7 +5,7 @@ import type { RemainingNode } from './api/generated';
 import type { StreetFilter } from './api/cities';
 import type { CorrectionState, CorrectionStore } from './correctionStore';
 
-const FILTERS: StreetFilter[] = ['all', 'incomplete', 'partial', 'completed'];
+const FILTERS: StreetFilter[] = ['all', 'incomplete', 'missing', 'partial', 'completed'];
 
 export function CityExplorerScreen({ store, correctionStore, enabled, fixtureMode, accountGeneration, onShowNode, onOpenActivity, onMarkComplete, onUndoManual }: {
   store: CityExplorerStore;
@@ -75,7 +75,7 @@ export function CityExplorerScreen({ store, correctionStore, enabled, fixtureMod
           {coverageMessage(state.streetCoverage?.status)}
           {!state.streetFilterApplied && <Text style={styles.notice}>Coverage is pending. The server cannot apply this filter yet and is showing all matching streets.</Text>}
           <TextInput value={state.streetQuery} onChangeText={(value) => store.setStreetQuery(value)} placeholder="Search streets" style={styles.search} accessibilityLabel="Search streets" />
-          <View style={styles.filters}>{FILTERS.map((filter) => <Pressable key={filter} onPress={() => store.setStreetFilter(filter)} style={[styles.filter, state.streetFilter === filter && styles.filterSelected]}><Text style={[styles.filterText, state.streetFilter === filter && styles.filterTextSelected]}>{filter}</Text></Pressable>)}</View>
+          <View style={styles.filters}>{FILTERS.map((filter) => <Pressable key={filter} onPress={() => store.setStreetFilter(filter)} style={[styles.filter, state.streetFilter === filter && styles.filterSelected]}><Text style={[styles.filterText, state.streetFilter === filter && styles.filterTextSelected]}>{filter === 'missing' ? 'unvisited' : filter}</Text></Pressable>)}</View>
           <StateError state={state.streetStatus} error={state.streetError} onRetry={() => void store.retry()} />
           {state.streetStatus === 'loading' && <Message text="Loading streets…" loading />}
           {state.streetStatus === 'empty' && <Message text="No streets match this filter." />}

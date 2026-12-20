@@ -39,7 +39,8 @@ test('street discovery and Node Hunter use real scoped coverage, consume node cl
   await page.getByRole('button', { name: 'Back to streets' }).click();
   await expect(page.locator('.street-row', { hasText: 'Orchard Street' })).toBeVisible();
   await page.getByRole('button', { name: 'Explore', exact: true }).click();
-  await page.getByRole('button', { name: 'Find missing nodes', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: 'Missing nodes' })).not.toBeChecked();
+  await page.getByRole('checkbox', { name: 'Missing nodes' }).check();
   await expect(page.getByRole('region', { name: 'Node Hunter', exact: true })).toContainText('Zoom closer');
   await page.getByRole('button', { name: 'Zoom to missing nodes', exact: true }).click();
   const hunter = page.getByRole('region', { name: 'Node Hunter', exact: true });

@@ -76,6 +76,21 @@ class CityGeographyProviderTests(unittest.TestCase):
         self.assertEqual(result["cities"], [{"relation_id": 42, "name": "Antwerp", "bounds": [4., 51., 4.5, 51.5]}])
         self.assertEqual(result["source_timestamp"], "2026-10-13T00:00:00+00:00")
 
+    def test_transfer_counts_actual_response_bytes_even_if_validation_fails(self):
+        body = json.dumps(COUNTRY).encode()
+        provider = self.provider(httpx.Response(200, content=body))
+        provider.fetch_country_catalog("BE", [8])
+        self.assertEqual(provider.bytes_downloaded, len(body))
+        invalid = b'{"remark":"incomplete"}'
+        provider = self.provider(httpx.Response(200, content=invalid))
+        with self.assertRaises(CityGeographyError):
+            provider.fetch_country_catalog("BE", [8])
+        self.assertEqual(provider.bytes_downloaded, len(invalid))
+        provider = self.provider(httpx.Response(429, content=b"rate limited"))
+        with self.assertRaises(CityGeographyError):
+            provider.fetch_country_catalog("BE", [8])
+        self.assertEqual(provider.bytes_downloaded, 0)
+
     def test_world_catalog_preserves_holes_and_multi_country_candidates_without_following_supplied_urls(self):
         requests = []
         world = json.loads(json.dumps(WORLD))

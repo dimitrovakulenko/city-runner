@@ -21,13 +21,20 @@ import { createDatasetApi } from '../../mobile/src/api/datasets';
 import { createImportBatchApi } from '../../mobile/src/api/importBatches';
 import { createHistoryImportApi } from '../../mobile/src/api/importHistories';
 import { createCorrectionApi } from '../../mobile/src/api/corrections';
-import type { ActivityFilters, ImportBatchItemResponse } from '../../mobile/src/api/generated';
+import type { ActivityFilters, ImportBatchItemResponse, RouteSuggestions, StreetHighlightPage, StreetPage, VisitedCityPage } from '../../mobile/src/api/generated';
 import { BrowserFiles } from './files';
 import { BrowserSessions } from './session';
 import { RouteFollowingStore } from './routeFollowing';
 
 export function createRuntime(sessions: BrowserSessions, baseUrl = '', fetchImpl = globalThis.fetch) {
   const options = { baseUrl, sessionStore: sessions, fetchImpl };
+  const request = createApiRequest(options);
+  const visitedCities = (page: number, rule: 'normal' | 'strict', signal: AbortSignal) =>
+    request<VisitedCityPage>(`/api/visited-cities?${new URLSearchParams({ page: String(page), page_size: '3', rule })}`, { signal });
+  const streetHighlights = (cityId: string, datasetId: string, rule: StreetPage['rule'], filter: StreetPage['filter'], q: string, signal: AbortSignal) =>
+    request<StreetHighlightPage>(`/api/cities/${cityId}/street-highlights?${new URLSearchParams({ dataset_id: datasetId, rule, filter, q })}`, { signal });
+  const routeSuggestions = (start: [number, number], targetM: number, signal: AbortSignal) =>
+    request<RouteSuggestions>(`/api/routes/suggestions?${new URLSearchParams({ longitude: String(start[0]), latitude: String(start[1]), target_m: String(targetM) })}`, { signal });
   const files = new BrowserFiles();
   const api = createActivityApi(options);
   const analytics = createAnalyticsApi(options);
@@ -45,12 +52,11 @@ export function createRuntime(sessions: BrowserSessions, baseUrl = '', fetchImpl
     else void activitySources.load(sourceSelection);
   });
   const account = new AccountStore(createAccountApi(options), sessions);
-  const explore = new ExploreStore(createExploreApi(options));
+  const explore = new ExploreStore(createExploreApi({ ...options, overviewNodes: true }));
   const cities = new CityExplorerStore(createCityExplorerApi(options), createDatasetApi(options));
   const preparation = new CoveragePreparationStore(createCoveragePreparationApi(options));
   const planner = new RoutePlannerStore(createRouteApi(options));
   const following = new RouteFollowingStore();
-  planner.subscribe((state) => following.setRoute(state.preview));
   const imports = new ImportStore(createBrowserImportApi(options, files, false), () => crypto.randomUUID(), () => {
     void sync.retryRefresh();
   }, createHistoryImportApi(options), (uri) => files.release(uri));
@@ -81,7 +87,7 @@ export function createRuntime(sessions: BrowserSessions, baseUrl = '', fetchImpl
   const reset = () => { following.reset(); sync.reset(); preparation.reset(); files.clear(); account.reset(); activitySources.reset(); activities.reset(); explore.reset(); cities.reset(); imports.reset(); corrections.reset(); planner.reset(); };
   sessions.subscribe(reset);
   const applyFilters = (filters: ActivityFilters) => { activities.setFilters(filters); explore.setFilters(filters); };
-  return { sessions, files, api, analytics, account, activities, activitySources, explore, cities, preparation, imports, corrections, planner, following, sync, reset, applyFilters };
+  return { sessions, files, api, analytics, account, activities, activitySources, explore, cities, visitedCities, streetHighlights, routeSuggestions, preparation, imports, corrections, planner, following, sync, reset, applyFilters };
 }
 
 export type Runtime = ReturnType<typeof createRuntime>;

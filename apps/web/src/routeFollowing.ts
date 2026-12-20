@@ -45,7 +45,7 @@ export function distanceFromRoute(point: Point, route: Point[]): number {
 /** Foreground-only guidance. Positions are ephemeral and never become activities. */
 export class RouteFollowingStore {
   private state = INITIAL;
-  private route: RoutePreviewResponse | null = null;
+  private route: Pick<RoutePreviewResponse, 'geometry'> | null = null;
   private coordinates: Point[] = [];
   private generation = 0;
   private watch: number | null = null;
@@ -59,7 +59,7 @@ export class RouteFollowingStore {
   subscribe(listener: (state: FollowingState) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener); }
   private update(patch: Partial<FollowingState>): void { this.state = { ...this.state, ...patch }; for (const listener of this.listeners) listener(this.state); }
 
-  setRoute(route: RoutePreviewResponse | null): void {
+  setRoute(route: Pick<RoutePreviewResponse, 'geometry'> | null): void {
     if (route === this.route) return;
     this.stop(); this.route = route;
     this.coordinates = route?.geometry.coordinates.map((point) => [...point] as Point) ?? [];

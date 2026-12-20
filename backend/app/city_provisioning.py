@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import Connection, Engine, text
 
 from backend.app.owner_guard import owner_lock
@@ -35,6 +35,12 @@ class CoveragePreparationCity(BaseModel):
     error: str | None
 
 
+class CoveragePreparationCountry(BaseModel):
+    country_code: str
+    state: Literal["queued", "fetching", "failed"]
+    error: str | None
+
+
 class CoveragePreparationResponse(BaseModel):
     enabled: bool
     state: Literal["ready", "pending", "failed", "unsupported"]
@@ -43,6 +49,8 @@ class CoveragePreparationResponse(BaseModel):
     unsupported_sources: int
     cities: list[CoveragePreparationCity]
     cities_truncated: bool
+    countries: list[CoveragePreparationCountry] = Field(default_factory=list)
+    provider_limit_reached: bool = False
 
 
 def enabled() -> bool:
@@ -92,13 +100,17 @@ def preparation_policy_parameters() -> dict[str, str]:
     except CityGeographyError:
         # The country checkpoint persists the safe configuration error.
         policies = {}
-    return {"city_policy_tasks": json.dumps({country: _country_task_key(country, levels)
-        for country, levels in policies.items()})}
+    tasks = json.dumps({country: _country_task_key(country, levels)
+        for country, levels in policies.items()}, sort_keys=True)
+    return {"city_policy_tasks": tasks, "city_index_policy": hashlib.sha256(tasks.encode()).hexdigest()}
 
 
 def preparation_policy_changed_sql() -> str:
     """Metadata-only predicate; callers bind the current public policy task map."""
-    return """(EXISTS (SELECT 1 FROM activity_preparation_countries scope
+    return """((request.state<>'ready' AND request.boundary_index_revision IS DISTINCT FROM
+        (SELECT revision FROM city_boundary_index_state WHERE singleton=TRUE))
+        OR (request.boundary_index_policy IS NOT NULL AND request.boundary_index_policy IS DISTINCT FROM :city_index_policy)
+        OR EXISTS (SELECT 1 FROM activity_preparation_countries scope
         WHERE scope.account_id=request.account_id AND scope.source_id=request.source_id
           AND scope.source_revision=request.source_revision
           AND CAST(:city_policy_tasks AS jsonb) ? scope.country_code::text
@@ -132,8 +144,9 @@ def enqueue_preparation_request(db: Connection, *, account_id: str, source_id: i
         return
     ensure_public_task(db, "world:" + _provider_versions()[0], "world")
     db.execute(text("""INSERT INTO activity_preparation_requests
-        (account_id,source_id,source_revision,state,phase)
-        SELECT CAST(:account AS varchar),CAST(:source AS bigint),CAST(:revision AS integer),'pending','catalog'
+        (account_id,source_id,source_revision,state,phase,boundary_index_revision)
+        SELECT CAST(:account AS varchar),CAST(:source AS bigint),CAST(:revision AS integer),'pending','catalog',
+            (SELECT revision FROM city_boundary_index_state WHERE singleton=TRUE)
         WHERE EXISTS (SELECT 1 FROM activity_sources WHERE account_id=CAST(:account AS varchar)
             AND id=CAST(:source AS bigint) AND revision=CAST(:revision AS integer)
             AND status='succeeded' AND activity_id IS NOT NULL)
@@ -160,10 +173,10 @@ def get_coverage_preparation(db: Connection, account_id: str) -> dict[str, Any]:
     }).mappings().one()
     failed, pending, unsupported = (int(counts[name]) for name in ("failed", "pending", "unsupported"))
     state = "failed" if failed else "pending" if pending else "unsupported" if unsupported else "ready"
-    rows = db.execute(text("""SELECT relation_id,name,state,error FROM (
-        SELECT DISTINCT ON (city.relation_id) city.relation_id,city.name,
+    rows = db.execute(text("""WITH owner_cities AS (
+        SELECT city.relation_id,city.name,
             CASE WHEN city.state='ready' AND dataset.status='active' THEN 'ready'
-                 WHEN request.state='failed' OR city.state='failed' OR task.status='failed' THEN 'failed'
+                 WHEN task.status='failed' OR city.state='failed' OR map_task.status='failed' THEN 'failed'
                  WHEN city.dataset_id IS NOT NULL OR task.map_import_task_id IS NOT NULL THEN 'importing'
                  WHEN task.status='running' THEN 'fetching' ELSE 'queued' END AS state,
             COALESCE(task.safe_error,request.safe_error) AS error
@@ -172,17 +185,41 @@ def get_coverage_preparation(db: Connection, account_id: str) -> dict[str, Any]:
         JOIN activity_sources source ON source.account_id=request.account_id
           AND source.id=request.source_id AND source.revision=request.source_revision
         JOIN city_public_tasks task ON task.task_key=city.task_key
+        LEFT JOIN map_import_tasks map_task ON map_task.id=task.map_import_task_id
         LEFT JOIN map_datasets dataset ON dataset.id=city.dataset_id
         WHERE city.account_id=:account AND source.status='succeeded' AND source.activity_id IS NOT NULL
-        ORDER BY city.relation_id,city.name
-        ) cities ORDER BY name,relation_id LIMIT :limit"""), {
+        ), ranked AS (
+            SELECT *,CASE state WHEN 'failed' THEN 0 WHEN 'fetching' THEN 1
+                WHEN 'importing' THEN 2 WHEN 'queued' THEN 3 ELSE 4 END AS priority FROM owner_cities
+        ), cities AS (
+            SELECT DISTINCT ON (relation_id) * FROM ranked ORDER BY relation_id,priority,name,error NULLS LAST
+        ) SELECT relation_id,name,state,error FROM cities ORDER BY priority,name,relation_id LIMIT :limit"""), {
         "account": account_id, "limit": MAX_OWNER_CITIES + 1,
     }).mappings().all()
     cities = [{"osm_relation_id": str(row["relation_id"]), "name": row["name"],
                "state": row["state"], "error": row["error"]} for row in rows[:MAX_OWNER_CITIES]]
+    countries = db.execute(text("""SELECT DISTINCT scope.country_code,
+            CASE task.status WHEN 'running' THEN 'fetching' ELSE task.status END AS state,
+            task.safe_error AS error
+        FROM activity_preparation_countries scope
+        JOIN activity_preparation_requests request USING(account_id,source_id,source_revision)
+        JOIN activity_sources source ON source.account_id=request.account_id
+          AND source.id=request.source_id AND source.revision=request.source_revision
+        JOIN city_public_tasks task USING(task_key)
+        WHERE scope.account_id=:account AND source.status='succeeded' AND source.activity_id IS NOT NULL
+          AND request.state IN ('pending','failed') AND task.status IN ('failed','queued','running')
+        ORDER BY scope.country_code,state,error LIMIT :limit"""), {
+        "account": account_id, "limit": MAX_OWNER_COUNTRIES,
+    }).mappings().all()
+    provider_limit_reached = db.execute(text("""SELECT utc_day=(clock_timestamp() AT TIME ZONE 'UTC')::date
+        AND (requests_reserved>=:requests OR bytes_reserved>=:bytes)
+        FROM city_provider_admission WHERE singleton=TRUE"""), {
+        "requests": PUBLIC_TASK_LIMIT, "bytes": PUBLIC_DAILY_BYTES,
+    }).scalar_one()
     return {"enabled": True, "state": state, "pending_sources": pending,
             "failed_sources": failed, "unsupported_sources": unsupported, "cities": cities,
-            "cities_truncated": len(rows) > MAX_OWNER_CITIES}
+            "cities_truncated": len(rows) > MAX_OWNER_CITIES, "countries": [dict(row) for row in countries],
+            "provider_limit_reached": provider_limit_reached}
 
 
 def retry_coverage_preparation(db: Connection, account_id: str) -> None:
@@ -190,55 +227,46 @@ def retry_coverage_preparation(db: Connection, account_id: str) -> None:
     if not enabled():
         return
     profile_version, _ = _provider_versions()
-    db.execute(text("""UPDATE city_public_tasks SET status='queued',attempts=0,
-        available_at=clock_timestamp(),lease_token=NULL,leased_until=NULL,safe_error=NULL,
-        updated_at=clock_timestamp()
-        WHERE task_key=:key AND status='failed'
-          AND EXISTS (SELECT 1 FROM activity_preparation_requests request
-              WHERE request.account_id=:account AND request.state='failed')"""), {
-        "key": f"world:{profile_version}", "account": account_id,
-    })
-    request_rows = db.execute(text("""SELECT request.source_id,request.source_revision
+    db.execute(text("""WITH retry_requests AS MATERIALIZED (
+        SELECT request.account_id,request.source_id,request.source_revision
         FROM activity_preparation_requests request JOIN activity_sources source
           ON source.account_id=request.account_id AND source.id=request.source_id
             AND source.revision=request.source_revision
         WHERE request.account_id=:account AND request.state='failed' AND source.status='succeeded'
           AND source.activity_id IS NOT NULL
-        ORDER BY request.updated_at,request.source_id LIMIT :limit FOR UPDATE OF request"""), {
-        "account": account_id, "limit": MAX_OWNER_ENROLLMENT,
-    }).mappings().all()
-    for row in request_rows:
-        db.execute(text("""UPDATE activity_preparation_requests SET state='pending',phase='catalog',
-            safe_error=NULL,updated_at=clock_timestamp()
-            WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
-            "account": account_id, "source": row["source_id"], "revision": row["source_revision"],
-        })
-        db.execute(text("""UPDATE city_public_tasks task SET status='queued',attempts=0,
-            available_at=clock_timestamp(),lease_token=NULL,leased_until=NULL,safe_error=NULL,
-            updated_at=clock_timestamp()
-            WHERE task.task_key IN (SELECT task_key FROM (
-                SELECT task_key FROM activity_preparation_countries WHERE account_id=:account
-                  AND source_id=:source AND source_revision=:revision
-                UNION SELECT task_key FROM activity_preparation_cities WHERE account_id=:account
-                  AND source_id=:source AND source_revision=:revision
-                ) linked ORDER BY task_key LIMIT :task_limit)
-              AND task.status='failed'"""), {
-            "account": account_id, "source": row["source_id"], "revision": row["source_revision"],
-            "task_limit": MAX_OWNER_ENROLLMENT,
-        })
-        db.execute(text("""UPDATE map_import_tasks task SET
-            status=CASE WHEN phase='backfill' THEN 'backfilling' ELSE 'queued' END,attempts=0,
-            available_at=clock_timestamp(),lease_token=NULL,leased_until=NULL,last_error=NULL,
-            updated_at=clock_timestamp()
-            WHERE task.id IN (SELECT city_task.map_import_task_id FROM activity_preparation_cities city
-                JOIN city_public_tasks city_task ON city_task.task_key=city.task_key
-                WHERE city.account_id=:account AND city.source_id=:source
-                  AND city.source_revision=:revision
-                ORDER BY city_task.map_import_task_id LIMIT :task_limit)
-              AND task.task_type='osm_import' AND task.status='failed'"""), {
-            "account": account_id, "source": row["source_id"], "revision": row["source_revision"],
-            "task_limit": MAX_OWNER_ENROLLMENT,
-        })
+        FOR UPDATE OF request
+        ), linked_cities AS MATERIALIZED (
+            SELECT city.task_key FROM activity_preparation_cities city
+            JOIN retry_requests USING(account_id,source_id,source_revision)
+        ), linked_tasks AS (
+            SELECT task_key FROM activity_preparation_countries
+            JOIN retry_requests USING(account_id,source_id,source_revision)
+            UNION SELECT task_key FROM linked_cities
+            UNION SELECT :world WHERE EXISTS (SELECT 1 FROM retry_requests)
+        ), retry_public AS (
+            UPDATE city_public_tasks task SET status=CASE WHEN map_import_task_id IS NULL THEN 'queued' ELSE 'succeeded' END,
+                attempts=0,available_at=clock_timestamp(),lease_token=NULL,leased_until=NULL,
+                safe_error=CASE WHEN map_import_task_id IS NULL THEN task.safe_error ELSE NULL END,
+                updated_at=clock_timestamp()
+            WHERE task.status='failed' AND task.task_key IN (SELECT task_key FROM linked_tasks)
+        ), retry_imports AS (
+            UPDATE map_import_tasks task SET
+                status=CASE WHEN phase='backfill' THEN 'backfilling' ELSE 'queued' END,attempts=0,
+                available_at=clock_timestamp(),lease_token=NULL,leased_until=NULL,last_error=NULL,
+                updated_at=clock_timestamp()
+            WHERE task.task_type='osm_import' AND task.status='failed' AND task.id IN (
+                SELECT public.map_import_task_id FROM city_public_tasks public JOIN linked_cities USING(task_key))
+        ), retry_cities AS (
+            UPDATE activity_preparation_cities city SET state='pending'
+            FROM retry_requests request WHERE city.account_id=request.account_id
+              AND city.source_id=request.source_id AND city.source_revision=request.source_revision AND city.state='failed'
+        )
+        UPDATE activity_preparation_requests request SET state='pending',phase='catalog',
+            candidate_cursor=NULL,safe_error=NULL,updated_at=clock_timestamp()
+        FROM retry_requests retry WHERE request.account_id=retry.account_id AND request.source_id=retry.source_id
+          AND request.source_revision=retry.source_revision"""), {
+        "account": account_id, "world": f"world:{profile_version}",
+    })
 
 
 def _points(tracks: Any) -> list[list[float]]:
@@ -290,13 +318,13 @@ def _world_candidate_countries(db: Connection, regions: Any, points: list[list[f
                 ST_SetSRID(ST_GeomFromGeoJSON((value->'geometry')::text),4326) AS boundary
             FROM jsonb_array_elements(CAST(:regions AS jsonb)) AS item(value)
         ), samples AS (
-            SELECT ST_SetSRID(ST_MakePoint((point->>0)::double precision,
-                (point->>1)::double precision),4326) AS position
+            SELECT ST_Collect(ST_SetSRID(ST_MakePoint((point->>0)::double precision,
+                (point->>1)::double precision),4326)) AS positions
             FROM jsonb_array_elements(CAST(:points AS jsonb)) AS item(point)
         )
         SELECT DISTINCT region.country_code
         FROM regions region JOIN samples sample
-          ON region.boundary && sample.position AND ST_Covers(region.boundary,sample.position)
+          ON region.boundary && sample.positions AND ST_Intersects(region.boundary,sample.positions)
         ORDER BY region.country_code"""), {
         "regions": json.dumps(candidates, allow_nan=False, separators=(",", ":")),
         "points": _points_json(points),
@@ -367,6 +395,26 @@ def _enqueue_country_page(db: Connection, account: str, source_id: int, revision
     return page[-1]
 
 
+def _link_candidate_city(db, account, source_id, revision, country, relation, name,
+                         selector, levels, scope=None):
+    task_key = _city_task_key(relation, selector_profile=selector, admin_levels=levels,
+                              selection_scope=scope)
+    ensure_public_task(db, task_key, "city", country_code=country, relation_id=relation,
+                       city_name=name[:200], selector_profile=selector, admin_levels=levels,
+                       selection_scope=scope)
+    dataset_id = _active_relation_dataset(db, relation)
+    if dataset_id is not None:
+        db.execute(text("""UPDATE city_public_tasks SET status='succeeded'
+            WHERE task_key=:key AND status='queued'"""), {"key": task_key})
+    db.execute(text("""INSERT INTO activity_preparation_cities
+        (account_id,source_id,source_revision,relation_id,name,task_key,dataset_id)
+        VALUES (:account,:source,:revision,:relation,:name,:key,:dataset)
+        ON CONFLICT DO NOTHING"""), {
+        "account": account, "source": source_id, "revision": revision,
+        "relation": relation, "name": name[:200], "key": task_key, "dataset": dataset_id,
+    })
+
+
 def _prepare_one_owner_step(engine: Engine) -> bool:
     with engine.connect() as db:
         candidate = db.execute(text("""SELECT account_id,source_id,source_revision
@@ -398,6 +446,49 @@ def _prepare_one_owner_step(engine: Engine) -> bool:
             return True
         profile_version, query_version = _provider_versions()
         if request["phase"] == "catalog":
+            remaining_points = points
+            if request["boundary_index_revision"]:
+                from backend.app.city_boundary_index import find_local_cities, local_policies
+                from backend.app.city_geography_provider import CityGeographyError
+                try:
+                    policies = local_policies()
+                except CityGeographyError:
+                    _mark_preparation_failed(db, account, source_id, revision, "invalid_city_country_policy")
+                    return True
+                local_cities, remaining_points = find_local_cities(db, points, policies)
+                policy_digest = preparation_policy_parameters()["city_index_policy"]
+                if request["boundary_index_policy"] != policy_digest:
+                    db.execute(text("""UPDATE activity_preparation_requests SET boundary_index_policy=:policy
+                        WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
+                        "policy": policy_digest, "account": account, "source": source_id, "revision": revision,
+                    })
+                cursor = int(request["candidate_cursor"] or 0)
+                if cursor < len(local_cities):
+                    page = local_cities[cursor:cursor + MAX_CITY_CANDIDATES_PER_STEP]
+                    for city in page:
+                        country = city["country_code"]
+                        _link_candidate_city(db, account, source_id, revision, country,
+                            city["relation_id"], city["name"], "admin-levels-v1", policies[country])
+                    db.execute(text("""UPDATE activity_preparation_requests
+                        SET candidate_cursor=:cursor,updated_at=clock_timestamp()
+                        WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
+                        "cursor": cursor + len(page),
+                        "account": account, "source": source_id, "revision": revision,
+                    })
+                    if cursor + len(page) < len(local_cities):
+                        return True
+                if not remaining_points:
+                    db.execute(text("""DELETE FROM activity_preparation_countries
+                        WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
+                        "account": account, "source": source_id, "revision": revision,
+                    })
+                    db.execute(text("""UPDATE activity_preparation_requests
+                        SET phase='city',country_codes='[]'::jsonb,country_cursor=NULL,candidate_cursor=NULL,
+                            updated_at=clock_timestamp()
+                        WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
+                        "account": account, "source": source_id, "revision": revision,
+                    })
+                    return True
             world = db.execute(text("""SELECT status,result_json,safe_error FROM city_public_tasks
                 WHERE task_key=:key"""), {"key": f"world:{profile_version}"}).mappings().one_or_none()
             if world is None or world["status"] not in {"succeeded", "failed"}:
@@ -407,13 +498,18 @@ def _prepare_one_owner_step(engine: Engine) -> bool:
                 _mark_preparation_failed(db, account, source_id, revision, world["safe_error"] or "city_provider_unavailable")
                 return True
             try:
-                countries = _world_candidate_countries(db, world["result_json"].get("regions"), points)
+                countries = _world_candidate_countries(db, world["result_json"].get("regions"), remaining_points)
             except (ValueError, TypeError, AttributeError):
                 _mark_preparation_failed(db, account, source_id, revision, "invalid_city_provider_response")
                 return True
             from backend.app.city_geography_provider import CityGeographyError
+            db.execute(text("""DELETE FROM activity_preparation_countries
+                WHERE account_id=:account AND source_id=:source AND source_revision=:revision
+                  AND NOT (country_code::text=ANY(CAST(:countries AS text[])))"""), {
+                "account": account, "source": source_id, "revision": revision, "countries": countries,
+            })
             db.execute(text("""UPDATE activity_preparation_requests SET country_codes=CAST(:countries AS jsonb),
-                phase='country',updated_at=clock_timestamp()
+                phase='country',candidate_cursor=NULL,updated_at=clock_timestamp()
                 WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
                 "countries": json.dumps(countries), "account": account, "source": source_id, "revision": revision,
             })
@@ -426,8 +522,15 @@ def _prepare_one_owner_step(engine: Engine) -> bool:
                 WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
                 "cursor": cursor, "account": account, "source": source_id, "revision": revision,
             })
-            if not countries:
+            if not countries and not request["boundary_index_revision"]:
                 _finalize_preparation(db, account, source_id, revision, points)
+            elif not countries:
+                # Locally discovered cities still need their complete boundary
+                # verified even when no fallback country covers the remaining samples.
+                db.execute(text("""UPDATE activity_preparation_requests SET phase='city'
+                    WHERE account_id=:account AND source_id=:source AND source_revision=:revision"""), {
+                    "account": account, "source": source_id, "revision": revision,
+                })
             return True
 
         if request["phase"] == "country":
@@ -502,23 +605,8 @@ def _prepare_one_owner_step(engine: Engine) -> bool:
                 selector = pending_country['selector_profile']
                 levels = list(pending_country['admin_levels']) if selector != 'admin-levels-v1' else None
                 scope = item.get('selection_scope') if selector == 'ca-municipal-v1' else None
-                task_key = _city_task_key(relation, selector_profile=selector,
-                                          admin_levels=levels, selection_scope=scope)
-                ensure_public_task(db, task_key, "city", country_code=pending_country["country_code"],
-                                   relation_id=relation, city_name=str(item["name"])[:200],
-                                   selector_profile=selector, admin_levels=levels, selection_scope=scope)
-                dataset_id = _active_relation_dataset(db, relation)
-                if dataset_id is not None:
-                    db.execute(text("""UPDATE city_public_tasks SET status='succeeded'
-                        WHERE task_key=:key AND status='queued'"""), {"key": task_key})
-                db.execute(text("""INSERT INTO activity_preparation_cities
-                    (account_id,source_id,source_revision,relation_id,name,task_key,dataset_id)
-                    VALUES (:account,:source,:revision,:relation,:name,:key,:dataset)
-                    ON CONFLICT DO NOTHING"""), {
-                    "account": account, "source": source_id, "revision": revision,
-                    "relation": relation, "name": str(item["name"])[:200],
-                    "key": task_key, "dataset": dataset_id,
-                })
+                _link_candidate_city(db, account, source_id, revision, pending_country["country_code"],
+                    relation, str(item["name"]), selector, levels, scope)
                 selected += 1
                 if selected >= MAX_CITY_CANDIDATES_PER_STEP:
                     break
@@ -646,7 +734,8 @@ def _enroll_existing_sources(engine: Engine) -> bool:
             ensure_public_task(db, "world:" + _provider_versions()[0], "world")
             reset = db.execute(text("""UPDATE activity_preparation_requests request SET
                 state='pending',phase='catalog',country_codes='[]'::jsonb,country_cursor=NULL,
-                candidate_cursor=NULL,unsupported_sample_count=NULL,safe_error=NULL,
+                candidate_cursor=NULL,unsupported_sample_count=NULL,safe_error=NULL,boundary_index_policy=NULL,
+                boundary_index_revision=(SELECT revision FROM city_boundary_index_state WHERE singleton=TRUE),
                 updated_at=clock_timestamp()
                 WHERE request.account_id=:account AND request.source_id=:source
                   AND request.source_revision=:revision AND {changed}
@@ -665,9 +754,9 @@ def _enroll_existing_sources(engine: Engine) -> bool:
                         "account": account, "source": row["id"], "revision": row["revision"],
                     })
             db.execute(text("""INSERT INTO activity_preparation_requests
-                (account_id,source_id,source_revision,state,phase)
+                (account_id,source_id,source_revision,state,phase,boundary_index_revision)
                 SELECT CAST(:account AS varchar),CAST(:source AS bigint),CAST(:revision AS integer),
-                    'pending','catalog'
+                    'pending','catalog',(SELECT revision FROM city_boundary_index_state WHERE singleton=TRUE)
                 WHERE EXISTS (SELECT 1 FROM activity_sources WHERE account_id=CAST(:account AS varchar)
                   AND id=CAST(:source AS bigint) AND revision=CAST(:revision AS integer)
                   AND status='succeeded' AND activity_id IS NOT NULL)
@@ -744,7 +833,7 @@ def _reconcile_disabled_requests(engine: Engine) -> bool:
     return True
 
 
-def _reserve_public_request(engine: Engine) -> dict[str, Any] | None:
+def _reserve_public_request(engine: Engine, *, city_only: bool = False) -> dict[str, Any] | None:
     if not enabled():
         return None
     token = uuid.uuid4().hex
@@ -775,10 +864,22 @@ def _reserve_public_request(engine: Engine) -> dict[str, Any] | None:
         rows = db.execute(text("""SELECT task_key,task_kind,country_code,admin_levels,relation_id,city_name,
                 selector_profile,selection_scope,
                 attempts,result_json FROM city_public_tasks
-            WHERE (status='queued' AND available_at<=clock_timestamp() OR
-                   status='running' AND leased_until<=clock_timestamp())
+            WHERE ((status='queued' AND available_at<=clock_timestamp()) OR
+                   (status='running' AND leased_until<=clock_timestamp()))
               AND attempts<5
-            ORDER BY created_at,task_key FOR UPDATE SKIP LOCKED LIMIT 1""")).mappings().first()
+              AND (NOT :city_only OR task_kind='city')
+              AND (task_kind<>'country' OR EXISTS (
+                  SELECT 1 FROM activity_preparation_countries scope
+                  JOIN activity_preparation_requests request USING(account_id,source_id,source_revision)
+                  WHERE scope.task_key=city_public_tasks.task_key AND request.state='pending'
+              ))
+              AND CASE WHEN task_kind='city' THEN :city_bytes ELSE :catalog_bytes END <= :remaining
+            ORDER BY CASE WHEN task_kind='city' THEN 0 ELSE 1 END,created_at,task_key
+            FOR UPDATE SKIP LOCKED LIMIT 1"""), {
+            "city_bytes": 64 * 1024 * 1024, "catalog_bytes": MAX_CATALOG_BYTES,
+            "remaining": PUBLIC_DAILY_BYTES - int(admission["bytes_reserved"]),
+            "city_only": city_only,
+        }).mappings().first()
         if rows is None:
             return None
         max_bytes = (64 * 1024 * 1024) if rows["task_kind"] == "city" else MAX_CATALOG_BYTES
@@ -793,13 +894,31 @@ def _reserve_public_request(engine: Engine) -> dict[str, Any] | None:
         db.execute(text("""UPDATE city_public_tasks SET status='running',attempts=attempts+1,
             lease_token=:token,leased_until=:until,updated_at=clock_timestamp()
             WHERE task_key=:key"""), {"token": token, "until": lease_until, "key": rows["task_key"]})
-        return {**dict(rows), "lease_token": token, "max_bytes": max_bytes}
+        return {**dict(rows), "lease_token": token, "max_bytes": max_bytes,
+                "reserved_day": admission["utc_day"]}
+
+
+def _release_public_reservation(db: Connection, task: dict[str, Any], downloaded: int | None,
+                                *, require_release: bool = False):
+    # An expired/crashed attempt or an unmeasured legacy reservation keeps its full charge.
+    refund = 0 if downloaded is None or "reserved_day" not in task else max(0, task["max_bytes"] - downloaded)
+    released = db.execute(text("""UPDATE city_provider_admission SET active_task_key=NULL,
+        active_lease_until=NULL,active_lease_token=NULL,
+        bytes_reserved=CASE WHEN utc_day=CAST(:day AS date) THEN GREATEST(0,bytes_reserved-:refund)
+                            ELSE bytes_reserved END
+        WHERE singleton=TRUE AND active_task_key=:key AND active_lease_token=:token"""), {
+        "key": task["task_key"], "token": task["lease_token"],
+        "day": task.get("reserved_day"), "refund": refund,
+    })
+    if released.rowcount != 1 and (require_release or "reserved_day" in task):
+        raise RuntimeError("city_public_task_lease_lost")
 
 
 def _finish_public_request(engine: Engine, task: dict[str, Any], *, result: dict | None = None,
                            map_task_id: int | None = None, error_code: str | None = None,
                            source_checksum: str | None = None,
-                           source_timestamp: str | None = None) -> None:
+                           source_timestamp: str | None = None,
+                           downloaded: int | None = None) -> None:
     key, token = task["task_key"], task["lease_token"]
     with engine.begin() as db:
         db.execute(text("SELECT singleton FROM city_provider_admission WHERE singleton=TRUE FOR UPDATE"))
@@ -827,15 +946,12 @@ def _finish_public_request(engine: Engine, task: dict[str, Any], *, result: dict
             })
         if updated.rowcount != 1:
             raise RuntimeError("city_public_task_lease_lost")
-        db.execute(text("""UPDATE city_provider_admission SET active_task_key=NULL,
-            active_lease_until=NULL,active_lease_token=NULL
-            WHERE singleton=TRUE AND active_task_key=:key AND active_lease_token=:token"""), {
-            "key": key, "token": token,
-        })
+        _release_public_reservation(db, task, downloaded)
 
 
 def _finish_city_import(db: Connection, task: dict[str, Any], map_task_id: int,
-                        source_checksum: str, source_timestamp: str | None) -> None:
+                        source_checksum: str, source_timestamp: str | None,
+                        downloaded: int | None = None) -> None:
     """Fence public lease and link the import task in the same commit."""
     key, token = task["task_key"], task["lease_token"]
     db.execute(text("SELECT singleton FROM city_provider_admission WHERE singleton=TRUE FOR UPDATE"))
@@ -850,37 +966,34 @@ def _finish_city_import(db: Connection, task: dict[str, Any], map_task_id: int,
     })
     if updated.rowcount != 1:
         raise RuntimeError("city_public_task_lease_lost")
-    released = db.execute(text("""UPDATE city_provider_admission SET active_task_key=NULL,
-        active_lease_until=NULL,active_lease_token=NULL
-        WHERE singleton=TRUE AND active_task_key=:key AND active_lease_token=:token"""), {
-        "key": key, "token": token,
-    })
-    if released.rowcount != 1:
-        raise RuntimeError("city_public_task_lease_lost")
+    _release_public_reservation(db, task, downloaded, require_release=True)
 
 
 def _perform_public_request(engine: Engine, task: dict[str, Any]) -> None:
     from backend.app.city_geography_provider import get_city_geography_provider, CityGeographyError
     from backend.app.map_imports import submit_osm_import
 
+    provider = None
     try:
         provider = get_city_geography_provider()
         if provider is None:
-            _finish_public_request(engine, task, error_code="city_provider_disabled")
+            _finish_public_request(engine, task, error_code="city_provider_disabled", downloaded=0)
             return
         if task["task_kind"] == "world":
             result = provider.fetch_world_catalog()
-            _finish_public_request(engine, task, result=result)
+            _finish_public_request(engine, task, result=result, downloaded=getattr(provider, "bytes_downloaded", 0))
         elif task["task_kind"] == "country":
             selector = task.get('selector_profile', 'admin-levels-v1')
             arguments = {'selector_profile': selector} if selector != 'admin-levels-v1' else {}
             result = provider.fetch_country_catalog(str(task["country_code"]), list(task["admin_levels"]), **arguments)
-            _finish_public_request(engine, task, result=result)
+            _finish_public_request(engine, task, result=result, downloaded=getattr(provider, "bytes_downloaded", 0))
         else:
             selector = task.get('selector_profile', 'admin-levels-v1')
             arguments = {'selector_profile': selector, 'country_code': task['country_code'],
                 'admin_levels': task['admin_levels'], 'selection_scope': task.get('selection_scope')
             } if selector != 'admin-levels-v1' else {}
+            if selector == 'admin-levels-v1' and task.get('admin_levels'):
+                arguments = {'country_code': task['country_code'], 'admin_levels': task['admin_levels']}
             result = provider.fetch_city_extract(int(task["relation_id"]), **arguments)
             payload = result["xml"]
             if not isinstance(payload, bytes) or len(payload) > task["max_bytes"]:
@@ -894,12 +1007,12 @@ def _perform_public_request(engine: Engine, task: dict[str, Any]) -> None:
                     source_timestamp=result["source_timestamp"], coverage_mode="complete",
                     coverage_evidence="Complete public city relation extract with named highways.",
                     _transaction_hook=lambda db, map_task_id, checksum, timestamp: _finish_city_import(
-                        db, task, map_task_id, checksum, timestamp),
+                        db, task, map_task_id, checksum, timestamp, getattr(provider, "bytes_downloaded", 0)),
                 )
     except CityGeographyError as error:
         code = str(error) if str(error).replace("_", "").isalnum() else "city_provider_unavailable"
         try:
-            _finish_public_request(engine, task, error_code=code)
+            _finish_public_request(engine, task, error_code=code, downloaded=getattr(provider, "bytes_downloaded", 0))
         except RuntimeError as stale:
             if str(stale) != "city_public_task_lease_lost":
                 raise
@@ -908,7 +1021,7 @@ def _perform_public_request(engine: Engine, task: dict[str, Any]) -> None:
         if isinstance(error, RuntimeError) and str(error) == "city_public_task_lease_lost":
             return
         try:
-            _finish_public_request(engine, task, error_code="city_provider_unavailable")
+            _finish_public_request(engine, task, error_code="city_provider_unavailable", downloaded=getattr(provider, "bytes_downloaded", 0))
         except RuntimeError as stale:
             if str(stale) != "city_public_task_lease_lost":
                 raise
@@ -922,11 +1035,12 @@ def process_city_provisioning_step(engine: Engine) -> bool:
     # prevent previously imported sources from entering preparation.
     if _enroll_existing_sources(engine):
         return True
-    if _prepare_one_owner_step(engine):
-        return True
-    task = _reserve_public_request(engine)
+    owner_worked = _prepare_one_owner_step(engine)
+    # A large import can leave hundreds of owner checkpoints. Let ready city
+    # extracts use provider admission without waiting for that entire backlog.
+    task = _reserve_public_request(engine, city_only=owner_worked)
     if task is None:
-        return False
+        return owner_worked
     _perform_public_request(engine, task)
     return True
 

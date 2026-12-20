@@ -136,6 +136,29 @@ class MapApiPostgisTests(unittest.TestCase):
         self.assertEqual(other["state"], "ready")
         self.assertEqual(other["visited_node_count"], 0)
 
+    def test_dataset_catalog_sorts_country_before_city_across_pages(self):
+        with self.engine.begin() as db:
+            ids = db.execute(text("""INSERT INTO map_datasets
+                (region,source_timestamp,source_checksum,eligibility_rule_version,selection_key,
+                 coverage_mode,coverage_evidence,status)
+                SELECT region,clock_timestamp(),md5(region), 'country-sort', 'country-sort',
+                    'complete','Synthetic country-sort fixture','active'
+                FROM unnest(ARRAY['Antwerp, BE','Zurich, CH','Amiens, FR','Bruges, BE']) region RETURNING id""")).scalars().all()
+            db.execute(text("""INSERT INTO cities(dataset_id,osm_relation_id,name,admin_level,boundary)
+                SELECT new_id,c.osm_relation_id,c.name,c.admin_level,c.boundary FROM cities c
+                CROSS JOIN unnest(CAST(:ids AS bigint[])) new_id WHERE c.dataset_id=:dataset"""),
+                {"ids": ids, "dataset": self.dataset})
+        try:
+            names = []
+            for page in (1, 2):
+                result = self.client.get('/api/datasets', params={'page': page, 'page_size': 2}, headers=self.headers(self.account))
+                self.assertEqual(result.status_code, 200, result.text)
+                names.extend(item['region'] for item in result.json()['items'])
+            self.assertEqual(names, ['Antwerp, BE','Bruges, BE','Zurich, CH','Amiens, FR'])
+        finally:
+            with self.engine.begin() as db:
+                db.execute(text('DELETE FROM map_datasets WHERE id=ANY(:ids)'), {'ids': ids})
+
     def add_activity(self, account, *, tracks, activity_id=None, source_status="succeeded"):
         activity_id = activity_id or (9007199254740993 if account == self.account else 9007199254740995)
         with self.engine.begin() as db:
@@ -205,6 +228,26 @@ class MapApiPostgisTests(unittest.TestCase):
                                  headers=self.headers(self.other))
         self.assertEqual([track["activity_id"] for track in other.json()["tracks"]], [str(bob_id)])
 
+    def test_world_overview_groups_only_owner_activity_locations_without_street_or_node_queries(self):
+        self.add_activity(self.account, tracks=[[[3.71, 51.05], [3.73, 51.05]]], activity_id=10001)
+        self.add_activity(self.account, tracks=[[[3.72, 51.05]]], activity_id=10002)
+        self.add_activity(self.account, tracks=[[[2.35, 48.85], [2.36, 48.86]]], activity_id=10003)
+        self.add_activity(self.other, tracks=[[[100, 25]]], activity_id=10004)
+        params = {"bbox": "-180,-85,180,85", "zoom": 4, "overview_nodes": "true"}
+        response = self.client.get("/api/map", params=params, headers=self.headers(self.account))
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(sum(location["activity_count"] for location in body["activity_locations"]), 3)
+        self.assertTrue(all(location["longitude"] < 5 for location in body["activity_locations"]))
+        self.assertEqual((body["tracks"], body["streets"], body["missing_nodes"], body["datasets"]),
+                         ([], [], [], []))
+        self.assertEqual(body["node_state"], "not-requested")
+        self.assertFalse(body["limits"]["tracks"]["truncated"])
+        self.assertEqual(self.client.get("/api/map", params={**params, "activity_type": "ride"},
+                         headers=self.headers(self.account)).json()["activity_locations"], [])
+        self.assertEqual(self.client.get("/api/map", params={**params, "zoom": 14},
+                         headers=self.headers(self.account)).status_code, 422)
+
     def test_bbox_candidate_budget_marks_false_positive_exhaustion_truncated(self):
         self.add_activity(self.account, tracks=[[[.5,.5],[1,.5]]], activity_id=900)
         false_positive_ids = range(1000, 1051)
@@ -216,11 +259,62 @@ class MapApiPostgisTests(unittest.TestCase):
         self.assertEqual(response.json()["tracks"], [])
         self.assertTrue(response.json()["limits"]["tracks"]["truncated"])
 
+        first = self.client.get("/api/map/tracks", params={"bbox": "0,0,2,2", "zoom": 16},
+                                headers=self.headers(self.account)).json()
+        self.assertEqual(first["tracks"], [])
+        self.assertFalse(first["truncated"])
+        self.assertIsNotNone(first["next_cursor"])
+        second = self.client.get("/api/map/tracks", params={"bbox": "0,0,2,2", "zoom": 16,
+                                 "before": first["next_cursor"]}, headers=self.headers(self.account)).json()
+        self.assertEqual([track["activity_id"] for track in second["tracks"]], ["900"])
+        self.assertIsNone(second["next_cursor"])
+
         healthy = self.client.get("/api/map", params={"bbox": "5,5,6,6", "zoom": 16},
                                   headers=self.headers(self.account))
         self.assertEqual(healthy.status_code, 200, healthy.text)
         self.assertEqual(healthy.json()["tracks"], [])
         self.assertFalse(healthy.json()["limits"]["tracks"]["truncated"])
+
+    def test_overview_tracks_preserve_subpixel_scale_bends(self):
+        points = [[.4, .5], [.4005, .50015], [.401, .5]]
+        self.add_activity(self.account, tracks=[points], activity_id=900)
+        self.add_activity(self.other, tracks=[points], activity_id=901)
+        response = self.client.get("/api/map/tracks", params={"bbox": "0,0,2,2", "zoom": 12},
+                                   headers=self.headers(self.account))
+        self.assertEqual(response.status_code, 200, response.text)
+        tracks = response.json()["tracks"]
+        self.assertEqual([track["activity_id"] for track in tracks], ["900"])
+        self.assertEqual(tracks[0]["geometry"]["coordinates"], points)
+
+    def test_city_overview_shows_both_node_states_and_visited_city_progress(self):
+        activity = self.add_activity(self.account, tracks=[[[.25, .5], [.75, .5]]], source_status=None)
+        self.add_successful_source(activity, [10001, 10002])
+        params = {"bbox": "0,0,2,2", "zoom": 12, "overview_nodes": True}
+        response = self.client.get("/api/map", params=params, headers=self.headers(self.account))
+        self.assertEqual(response.status_code, 200, response.text)
+        view = response.json()
+        self.assertEqual(view["node_state"], "ready")
+        self.assertEqual({node["node_id"] for node in view["visited_nodes"]}, {"10001", "10002"})
+        self.assertEqual(len(view["missing_nodes"]), 1)
+        visited_only = self.client.get("/api/map", params={**params, "include_missing": False, "include_streets": False},
+                                       headers=self.headers(self.account)).json()
+        self.assertEqual(visited_only["missing_nodes"], [])
+        self.assertEqual(visited_only["streets"], [])
+        self.assertEqual(visited_only["visited_nodes"], view["visited_nodes"])
+        self.assertEqual(visited_only["limits"]["missing_nodes"]["limit"], 0)
+        wide = self.client.get("/api/map", params={**params, "zoom": 11},
+                               headers=self.headers(self.account)).json()
+        self.assertEqual((wide["node_state"], wide["missing_nodes"], wide["visited_nodes"], wide["streets"]),
+                         ("not-requested", [], [], []))
+        other = self.client.get("/api/map", params=params, headers=self.headers(self.other)).json()
+        self.assertEqual(other["visited_nodes"], [])
+        self.assertEqual(len(other["missing_nodes"]), 3)
+        overview = self.client.get("/api/visited-cities", headers=self.headers(self.account))
+        self.assertEqual(overview.status_code, 200, overview.text)
+        self.assertEqual(overview.json()["total"], 1)
+        self.assertEqual(overview.json()["items"][0]["visited_nodes"], 2)
+        self.assertEqual(overview.json()["items"][0]["eligible_nodes"], 3)
+        self.assertEqual(self.client.get("/api/visited-cities", headers=self.headers(self.other)).json()["items"], [])
 
     def test_pending_import_and_progress_are_separate_and_ready_zero_shows_missing_nodes(self):
         self.add_activity(self.account, tracks=[[[.25,.5],[.75,.5]]], source_status="succeeded")

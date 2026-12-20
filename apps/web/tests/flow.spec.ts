@@ -26,6 +26,7 @@ test('real backend drives activities, street contributions, manual completion an
   await signIn(page);
   await expect(page.getByText('Morning loop [synthetic]', { exact: true })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Missing nodes' })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Visited nodes' })).toBeChecked();
   await page.getByRole('button', { name: 'Activities', exact: true }).click();
   await page.getByRole('button', { name: /Morning loop \[synthetic\]/ }).click();
   await expect(page.getByRole('heading', { name: 'Morning loop [synthetic]' })).toBeVisible();

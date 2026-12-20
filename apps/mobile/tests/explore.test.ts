@@ -88,6 +88,39 @@ test('map and progress client serialize the shared filters and coverage scope', 
   }
 });
 
+test('a truncated overview loads older tracks using the same viewport and filters', async () => {
+  const urls: URL[] = [];
+  const makeTrack = (activity_id: string) => ({ activity_id, name: 'Run', date: '2025-01-02', geometry: { type: 'LineString', coordinates: [[3.7, 51], [3.71, 51]] } });
+  const newest = makeTrack('9007199254740993');
+  const older = makeTrack('9007199254740992');
+  const client = createExploreApi({ baseUrl: 'https://api.test', sessionStore: sessionStore('opaque'), fetchImpl: async (raw) => {
+    const url = new URL(String(raw)); urls.push(url);
+    if (url.pathname === '/api/map') return Response.json(mapResult({ tracks: [newest], limits: { tracks: { returned: 1, limit: 50, truncated: true } } as MapResponse['limits'] }));
+    return Response.json(url.searchParams.has('before') ? { tracks: [older], next_cursor: null, truncated: false }
+      : { tracks: [newest], next_cursor: newest.activity_id, truncated: false });
+  } });
+  const result = await client.getMap(viewport.bbox, viewport.zoom, 'normal', undefined, { source: 'fit' });
+  assert.deepEqual(result.tracks.map((track) => track.activity_id), [newest.activity_id, older.activity_id]);
+  assert.equal(result.limits.tracks.truncated, false);
+  assert.equal(urls[2]?.searchParams.get('before'), newest.activity_id);
+  assert.ok(urls.every((url) => url.searchParams.get('bbox') === viewport.bbox.join(',') && url.searchParams.get('source') === 'fit'));
+});
+
+test('web viewport requests only enabled node layers and bounds the track pages', async () => {
+  const urls: URL[] = [];
+  const client = createExploreApi({ baseUrl: 'https://api.test', sessionStore: sessionStore('opaque'), overviewNodes: true, fetchImpl: async (raw) => {
+    const url = new URL(String(raw)); urls.push(url);
+    if (url.pathname === '/api/map') return Response.json(mapResult({ limits: { tracks: { returned: 0, limit: 50, truncated: true } } as MapResponse['limits'] }));
+    return Response.json({ tracks: [], next_cursor: String(urls.length), truncated: false });
+  } });
+  const result = await client.getMap(viewport.bbox, 11, 'normal', undefined, undefined, 'lifetime', { missing: false, visited: true, streets: false });
+  assert.equal(urls[0]?.searchParams.get('include_missing'), 'false');
+  assert.equal(urls[0]?.searchParams.get('include_streets'), 'false');
+  assert.equal(urls[0]?.searchParams.has('include_visited'), false);
+  assert.equal(urls.length, 5);
+  assert.equal(result.limits.tracks.truncated, true);
+});
+
 test('multipart upload leaves boundary header to fetch and returns duplicate state', async () => {
   const store = sessionStore('opaque');
   let init: RequestInit | undefined;
@@ -369,24 +402,43 @@ test('foreground refresh does not overlap slow progress requests', async () => {
   await running;
 });
 
+test('web panning reuses ready progress while refreshing the map', async () => {
+  let progressReads = 0;
+  let mapReads = 0;
+  const store = new ExploreStore(api({
+    getMap: async () => { mapReads++; return mapResult(); },
+    getProgress: async () => { progressReads++; return progressResult(); },
+  }));
+  await store.refreshViewport(viewport, false);
+  await store.refreshViewport({ ...viewport, zoom: 15 }, false);
+  assert.equal(mapReads, 2);
+  assert.equal(progressReads, 1);
+});
+
 test('foreground refresh cannot publish the old viewport during the camera debounce', async () => {
   let progressReads = 0;
   let mapReads = 0;
   const waiting = deferred<ProgressResponse>();
+  const nextMap = deferred<MapResponse>();
   const nextViewport: Viewport = { bbox: [3.7, 51.1, 3.9, 51.2], zoom: 14 };
   const store = new ExploreStore(api({
-    getMap: async (bbox) => { mapReads++; return mapResult({ bbox: bbox as MapResponse['bbox'] }); },
+    getMap: async (bbox) => ++mapReads === 1 ? mapResult({ bbox: bbox as MapResponse['bbox'] }) : nextMap.promise,
     getProgress: async () => ++progressReads === 1 ? progressResult() : waiting.promise,
   }));
   await store.refreshViewport(viewport);
+  const displayedMap = store.getState().map;
   const foreground = store.refreshForeground();
   store.invalidateViewport();
   waiting.resolve(progressResult());
   await foreground;
   assert.equal(mapReads, 1);
-  assert.equal(store.getState().map, null);
-  await store.refreshViewport(nextViewport);
+  assert.equal(store.getState().map, displayedMap);
+  assert.equal(store.getState().mapStatus, 'loading');
+  const refresh = store.refreshViewport(nextViewport);
   assert.equal(mapReads, 2);
+  assert.equal(store.getState().map, displayedMap);
+  nextMap.resolve(mapResult({ bbox: nextViewport.bbox }));
+  await refresh;
   assert.deepEqual(store.getState().map?.bbox, nextViewport.bbox);
 });
 

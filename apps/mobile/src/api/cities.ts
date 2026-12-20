@@ -8,8 +8,8 @@ import type {
   StreetPage,
 } from './generated';
 
-export type StreetFilter = 'all' | 'incomplete' | 'partial' | 'completed' | 'nearly-complete';
-export type StreetSort = 'name' | 'completion-desc' | 'completion-asc' | 'remaining-asc';
+export type StreetFilter = StreetPage['filter'];
+export type StreetSort = StreetPage['sort'];
 
 export interface CityExplorerApi {
   getProgress(rule: 'normal' | 'strict', signal?: AbortSignal): Promise<ProgressResponse>;

@@ -79,8 +79,9 @@ test('location, account-scoped viewport and offline recovery use the real browse
   const controls = page.getByRole('region', { name: 'Activity and map filters' });
   await controls.locator('summary').click(); await controls.getByLabel('File source').selectOption('fit'); await controls.getByLabel('Map coverage').selectOption('filtered');
   await controls.getByRole('button', { name: 'Apply filters' }).click();
-  await expect(page.locator('.map-message')).toContainText('Coverage uses');
-  await page.getByRole('button', { name: 'Find missing nodes', exact: true }).click();
+  await expect(page.locator('.map-message')).toContainText('nodes in view');
+  await expect(page.getByRole('checkbox', { name: 'Missing nodes' })).not.toBeChecked();
+  await page.getByRole('checkbox', { name: 'Missing nodes' }).check();
   await expect(page.locator('.hunter-list .node-row').first()).toBeVisible();
   await expect(page.getByRole('region', { name: 'Node Hunter' })).toContainText('missing in this selection');
   await context.setOffline(true);

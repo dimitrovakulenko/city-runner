@@ -2,7 +2,7 @@ import { ApiError } from './api/client';
 import type { ApiErrorKind } from './api/client';
 import type { CityExplorerApi, StreetFilter, StreetSort } from './api/cities';
 import type { DatasetApi } from './api/datasets';
-import type { CityItem, ContributionPage, ContributingActivity, DatasetCoverage, DatasetItem, ProgressDataset, ProgressResponse, RemainingNode, StreetDetail, StreetItem } from './api/generated';
+import type { CityItem, ContributionPage, ContributingActivity, DatasetCoverage, DatasetItem, ProgressDataset, ProgressResponse, RemainingNode, StreetDetail, StreetItem, VisitedCityItem } from './api/generated';
 
 export type CityLoadState = 'idle' | 'loading' | 'loading-more' | 'ready' | 'empty' | 'offline' | 'sign-in-required' | 'error';
 const PAGE_SIZE = 50;
@@ -362,6 +362,22 @@ export class CityExplorerStore {
       detail: null, remainingNodes: null, detailStatus: 'idle', detailError: null,
       contributions: [], contributionPage: 0, contributionTotal: null, contributionCoverage: null, contributionStatus: 'idle', contributionError: null });
     this.focusMap(city.bounds);
+    void this.loadStreets(1, false);
+  }
+  openVisitedCity(city: VisitedCityItem): void {
+    if (!validBigintId(city.dataset_id) || !validBigintId(city.id) || !validBounds(city.bounds)) return;
+    this.invalidateSelectionRequests();
+    this.selectedDatasetRequest++;
+    this.mapStreetContext = true;
+    this.update({ selectedDatasetId: city.dataset_id, selectedDataset: this.state.datasets.find(item => item.dataset_id === city.dataset_id) ?? null,
+      selectedCityId: city.id, selectedCityName: city.name, cityQuery: '', cities: [], cityPage: 0, cityTotal: 0, cityCoverage: null, cityStatus: 'idle', cityError: null,
+      streetQuery: '', streetFilter: 'incomplete', streetSort: 'status', streets: [], streetPage: 0, streetTotal: 0, streetCoverage: null,
+      streetFilterApplied: true, streetSortApplied: true, streetStatus: 'loading', streetError: null, selectedStreetId: null,
+      detail: null, remainingNodes: null, detailPage: 0, detailStatus: 'idle', detailError: null,
+      contributions: [], contributionPage: 0, contributionTotal: null, contributionCoverage: null, contributionAvailable: false,
+      contributionStatus: 'idle', contributionError: null });
+    this.focusMap(city.bounds);
+    void this.loadCities(1, false);
     void this.loadStreets(1, false);
   }
   backToCities(): void {
